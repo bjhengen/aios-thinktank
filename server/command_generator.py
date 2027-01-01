@@ -780,7 +780,18 @@ class SimpleCommandParser:
             MotorCommand or None if parsing fails
         """
         command_str = command_str.lower().strip()
+        if re.match(r"(stop|s)\b", command_str):  # whatever follows it
+            return MotorCommand.stop()
+        try:
+            command = SimpleCommandParser._parse_move(command_str)
+            if command:
+                command.validate()
+            return command
+        except ValueError:  # not a number, or out of range
+            return None
 
+    @staticmethod
+    def _parse_move(command_str: str) -> Optional[MotorCommand]:
         # Handle direct numeric format: "200,200,1,1,2000"
         if ',' in command_str:
             parts = command_str.split(',')
@@ -814,9 +825,7 @@ class SimpleCommandParser:
         speed = int(parts[1]) if len(parts) > 1 else 200
         duration_ms = int(parts[2]) if len(parts) > 2 else 0
 
-        if cmd in ["stop", "s"]:
-            return MotorCommand.stop()
-        elif cmd in ["forward", "f", "fwd"]:
+        if cmd in ["forward", "f", "fwd"]:
             return MotorCommand.forward(speed, duration_ms)
         elif cmd in ["backward", "b", "back"]:
             return MotorCommand.backward(speed, duration_ms)

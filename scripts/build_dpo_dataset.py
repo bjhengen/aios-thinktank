@@ -134,16 +134,15 @@ def main():
                 if min(fc, fl, fr) < EMERGENCY_CM and is_fwd:
                     parsed.command = MotorCommand.stop()
                     applied.append("emergency_stop")
-                else:
-                    # 2 & 3. blind / stuck reflexes (skipped under emergency, as live)
-                    b = parsed.command
-                    parsed = cg.check_and_override_if_blind(parsed, sensors)
-                    if parsed.command is not b:
-                        applied.append("blind_reflex")
-                    b = parsed.command
-                    parsed = cg.check_and_override_if_stuck(parsed, sensors)
-                    if parsed.command is not b:
-                        applied.append("stuck_escape")
+                # 2 & 3. blind / stuck reflexes (they see emergency stops too, as live)
+                b = parsed.command
+                parsed = cg.check_and_override_if_blind(parsed, sensors)
+                if parsed.command is not b:
+                    applied.append("blind_reflex")
+                b = parsed.command
+                parsed = cg.check_and_override_if_stuck(parsed, sensors)
+                if parsed.command is not b:
+                    applied.append("stuck_escape")
 
                 # 4. sanitize (speed/duration caps)
                 before_san = parsed.command

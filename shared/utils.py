@@ -3,8 +3,11 @@ Shared utility functions for AI Car Control System.
 """
 
 import logging
+import socket
 import sys
 from typing import Optional
+
+LINK_TIMEOUT = 2  # seconds
 
 
 def setup_logging(name: str, level: int = logging.INFO) -> logging.Logger:
@@ -34,6 +37,20 @@ def setup_logging(name: str, level: int = logging.INFO) -> logging.Logger:
         logger.addHandler(handler)
 
     return logger
+
+
+def give_up_on_silence(sock: socket.socket) -> None:
+    """
+    Have a TCP connection end once the other side has been out of reach for LINK_TIMEOUT.
+
+    Without this, a command held up by the Wi-Fi is delivered whenever the link
+    comes back, and a car that lost power looks connected for many minutes.
+    """
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, LINK_TIMEOUT * 1000)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 1)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 1)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, LINK_TIMEOUT)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
 
 def clamp(value: float, min_val: float, max_val: float) -> float:

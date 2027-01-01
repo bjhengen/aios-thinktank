@@ -4,6 +4,7 @@ The motor controller against the simulated RoboClaw.
 Most tests step the motor thread's work by hand on a pretend clock. The ones
 at the end run the real thread in real time.
 """
+import logging
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -405,6 +406,47 @@ def test_restarting_the_program_clears_the_lockout():
     assert again.move(MotorCommand.forward(200, 500)) is True
 
 
+# a stop that arrives at an awkward moment
+
+class CallsDuring(FakePort):
+    """Runs during(speeds) while a drive message is being sent."""
+    during = None
+
+    def _apply(self, cmd, d):
+        if self.during and cmd in (34, 37):
+            call, self.during = self.during, None
+            call()
+        return super()._apply(cmd, d)
+
+
+def test_a_stop_during_the_sensor_check_keeps_the_drive_message_from_going_out():
+    r = Rig(guard=lambda left, right: r.motors.stop("test")).connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.motors.step()
+    assert r.still
+
+
+def test_a_stop_while_the_drive_message_is_going_out_follows_it_at_once():
+    r = Rig(port_type=CallsDuring).connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.port.during = lambda: r.motors.stop("test")
+    assert r.motors.step() == 0
+    r.motors.step()
+    assert r.still
+
+
+def test_a_move_that_arrives_while_the_car_is_being_stopped_is_not_lost():
+    r = Rig(port_type=CallsDuring).connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(0.2)
+    r.motors.stop("test")
+    r.port.during = lambda: r.motors.move(MotorCommand.backward(200, 2000))
+    r.motors.step()
+    assert r.motors.busy
+    r.run(0.2)
+    assert max(r.wheels) < 0
+
+
 # the real thread, in real time
 
 @pytest.fixture
@@ -501,6 +543,43 @@ def test_a_stop_waits_only_briefly_behind_a_failed_read(live):
     motors.stop("test")
     assert wait_for(lambda: still(port), 1)
     assert time.monotonic() - asked < 0.3
+
+
+@pytest.fixture
+def frozen_terminal():
+    """Writing to the log hangs, as it does after Ctrl-S or when an SSH session stalls."""
+    hung, release = threading.Event(), threading.Event()
+
+    class Frozen(logging.Handler):
+        def emit(self, record):
+            hung.set()
+            release.wait(3)
+
+    handler = Frozen()
+    motor_controller.logger.addHandler(handler)
+    yield hung
+    release.set()
+    motor_controller.logger.removeHandler(handler)
+
+
+def test_an_obstacle_stops_the_car_even_if_the_terminal_is_frozen(live, frozen_terminal):
+    blocked = []
+    motors, port = live(guard=lambda left, right: blocked[0] if blocked else None)
+    frozen_terminal.clear()
+    motors.move(MotorCommand.forward(200, 2000))
+    time.sleep(0.2)
+    blocked.append("something is close")
+    assert wait_for(lambda: still(port), 0.3)
+    assert frozen_terminal.wait(0.5), "this test needs something to be logged"
+
+
+def test_stop_works_even_if_the_terminal_is_frozen(live, frozen_terminal):
+    motors, port = live()
+    motors.move(MotorCommand.forward(200, 2000))
+    time.sleep(0.2)
+    threading.Thread(target=motors.stop, args=("test",), daemon=True).start()
+    assert wait_for(lambda: still(port), 0.3)
+    assert frozen_terminal.wait(0.5), "this test needs something to be logged"
 
 
 def test_cleanup_in_the_middle_of_a_move_stops_the_motors(live):

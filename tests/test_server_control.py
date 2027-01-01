@@ -4,6 +4,8 @@ The server's control loop, its connection to the car, and the two together.
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
+import queue
+import signal
 import socket
 import subprocess
 import threading
@@ -271,9 +273,13 @@ def test_the_server_and_the_car_drive_together(drive, car_program):
     time.sleep(0.3)
     port.catch_up()
     parked = port.count[0]
-    time.sleep(1)
-    port.catch_up()
-    assert port.count[0] == parked            # and it won't drive at the obstacle
+    nearest = parked
+    for _ in range(20):
+        time.sleep(0.1)
+        port.catch_up()
+        nearest = max(nearest, port.count[0])
+    assert nearest == parked                  # it won't drive at the obstacle
+    assert port.count[0] < parked             # and it backs away, being too close to turn
     assert car.motors.fault is None
 
 
@@ -303,3 +309,161 @@ def test_manual_mode_drives_the_car(car_program, monkeypatch):
     assert parked == (0, 0) and stopped == (0, 0)
     assert forward[0] == forward[1] > 0
     assert left[0] < 0 < left[1]
+
+
+# things typed or sent while there is no car to act on them
+
+@pytest.fixture
+def manual(monkeypatch):
+    """Manual mode with a pretend keyboard. Gives (controller, type_line)."""
+    controller = ServerController(manual_mode=True)
+    controller.network_server = NetworkServer("127.0.0.1", 0)
+    controller.network_server.start()
+    controller.running = True
+    typed = queue.Queue()
+
+    def keyboard(*_):
+        line = typed.get()
+        if line is None:
+            raise EOFError
+        return line
+
+    monkeypatch.setattr("builtins.input", keyboard)
+    thread = threading.Thread(target=controller.run_manual_control, daemon=True)
+    thread.start()
+
+    def type_line(line):
+        typed.put(line)
+        assert wait_for(typed.empty, 3), "the line was left waiting in the terminal"
+
+    yield controller, type_line
+    controller.running = False
+    typed.put(None)
+    thread.join(3)
+    controller.network_server.stop()
+
+
+def test_a_command_typed_while_no_car_is_connected_is_never_sent_later(manual):
+    controller, type_line = manual
+    type_line("forward 200")
+    type_line("forward 200")
+    car = FakeCar(controller.network_server.server_socket.getsockname()[1])
+    car.send_picture(1)
+    assert car.command(timeout=1.5) is None
+    type_line("forward 150")
+    assert car.command().left_speed == 150
+
+
+def test_a_typing_mistake_does_not_end_manual_mode(manual):
+    controller, type_line = manual
+    car = FakeCar(controller.network_server.server_socket.getsockname()[1])
+    car.send_picture(1)
+    assert wait_for(lambda: getattr(controller.network_server.get_active_connection(), "ready", False))
+    for line in ("forward 2oo", "forward 999", "left 200 long", "", "1,2,3,4,5"):
+        type_line(line)
+    type_line("forward 150")
+    assert car.command().left_speed == 150
+
+
+def test_the_newest_connection_is_the_one_in_use():
+    """After the Pi loses power its old connection can look alive for a while."""
+    server = NetworkServer("127.0.0.1", 0)
+    server.start()
+    try:
+        port = server.server_socket.getsockname()[1]
+        old = FakeCar(port)
+        assert wait_for(server.get_active_connection)
+        first = server.get_active_connection()
+        new = FakeCar(port)
+        assert wait_for(lambda: server.get_active_connection() is not first)
+        assert server.get_active_connection().is_alive()
+        old.sock.close(), new.sock.close()
+    finally:
+        server.stop()
+
+
+def test_both_ends_give_up_on_a_link_that_has_gone_quiet():
+    """Otherwise a command held up by the Wi-Fi moves the car when the link comes back."""
+    from pi.network_client import NetworkClient
+    server = NetworkServer("127.0.0.1", 0)
+    server.start()
+    client = NetworkClient()
+    client.host, client.port = "127.0.0.1", server.server_socket.getsockname()[1]
+    try:
+        assert client.connect()
+        assert wait_for(server.get_active_connection)
+        for sock in (client.socket, server.get_active_connection().conn):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 2000
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) <= 2
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) <= 2
+    finally:
+        client.disconnect()
+        server.stop()
+
+
+# stopping the server
+
+AI_MODE = """
+import time
+from server import server_control
+class Model:
+    model_name = "fake"
+    def __init__(self, *a, **k): pass
+    def load(self): pass
+    def unload(self): pass
+    def process_frame(self, *a, **k): return {answer!r}
+    process_with_history = process_frame
+server_control.VisionModel = Model
+server_control.main()
+"""
+
+
+@pytest.mark.parametrize("mode", ["manual", "ai"])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_stopping_the_server_stops_the_car_at_once(mode, sig, tmp_path):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    run = ["-m", "server.server_control", "--manual"] if mode == "manual" else ["-c", AI_MODE.format(answer=FORWARD)]
+    server = subprocess.Popen([sys.executable, *run, "--host", "127.0.0.1", "--port", str(port)],
+                              cwd=tmp_path, env={**os.environ, "PYTHONPATH": REPO}, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        cars = []
+
+        def connected():
+            try:
+                cars.append(FakeCar(port))
+                return True
+            except ConnectionRefusedError:
+                return False
+
+        assert wait_for(connected, 10)
+        car = cars[0]
+        car.send_picture(1)
+        time.sleep(0.3)
+        if mode == "manual":
+            server.stdin.write("forward 200\n")
+            server.stdin.flush()
+        assert not car.command(timeout=3).is_stop
+        server.send_signal(sig)
+        stop = car.command(timeout=0.5)
+        assert stop and stop.is_stop
+        assert server.wait(5) == 0
+        assert "Traceback" not in server.stdout.read()
+    finally:
+        server.kill()
+        server.wait()
+
+
+# walls
+
+def test_a_model_that_keeps_driving_at_a_wall_gets_turned_away_from_it(drive):
+    _, _, car = drive()
+    commands = []
+    for number in range(1, 5):
+        car.send_picture(number, fc=160)
+        commands.append(car.command())
+    assert not any(c.left_dir == c.right_dir == Direction.FORWARD for c in commands)
+    assert any(not c.is_stop for c in commands), "it would sit at the wall forever"

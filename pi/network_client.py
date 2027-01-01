@@ -11,7 +11,7 @@ from typing import Optional, Callable
 from shared.protocol import (
     FrameProtocol, MotorCommand, SensorData, COMMAND_SIZE
 )
-from shared.utils import setup_logging
+from shared.utils import give_up_on_silence, setup_logging
 from pi.config import config
 
 
@@ -54,6 +54,7 @@ class NetworkClient:
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.socket.settimeout(config.connection_timeout)
             self.socket.connect((self.host, self.port))
+            give_up_on_silence(self.socket)
 
             self._received.clear()
             self.connected = True

@@ -16,7 +16,7 @@ from shared.protocol import (
     FrameProtocol, MotorCommand, SensorData, FRAME_HEADER_SIZE, SENSOR_MAGIC,
     MAX_FRAME_SIZE, COMMAND_SIZE, DEFAULT_PORT, NOT_AN_ANSWER
 )
-from shared.utils import setup_logging
+from shared.utils import give_up_on_silence, setup_logging
 from server.config import config
 
 
@@ -60,6 +60,10 @@ class CarConnection:
     def stop(self) -> None:
         """Stop receiving and close connection."""
         self.running = False
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)  # reaches the car at once and ends the receive thread
+        except OSError:
+            pass
         if self.receive_thread:
             self.receive_thread.join(timeout=2.0)
         try:
@@ -278,6 +282,7 @@ class NetworkServer:
             try:
                 conn, addr = self.server_socket.accept()
                 conn.settimeout(10.0)  # 10s timeout for recv operations
+                give_up_on_silence(conn)
 
                 # Create and start connection handler
                 car_conn = CarConnection(conn, addr)
@@ -300,7 +305,7 @@ class NetworkServer:
 
     def get_active_connection(self) -> Optional[CarConnection]:
         """
-        Get the first active car connection.
+        Get the newest active car connection. An older one may be a car that lost power.
 
         Returns:
             CarConnection instance, or None if no active connections
@@ -310,7 +315,7 @@ class NetworkServer:
             self.connections = [c for c in self.connections if c.is_alive()]
 
             if self.connections:
-                return self.connections[0]
+                return self.connections[-1]
             return None
 
     def broadcast_command(self, command: MotorCommand) -> int:

@@ -103,3 +103,32 @@ def test_a_runaway_cannot_raise_its_own_limit_through_new_moves():
                           lambda t: (2400, 2400 + 6000 * t))
     assert problem and "right" in problem and "too fast" in problem
     assert when < 0.6
+
+
+def lagging_car(targets_at, lag, seconds=3.0, step=0.05):
+    """Wheels that close in on each new speed gradually. Returns what the watch says."""
+    counts, speeds, t = [0.0, 0.0], [0.0, 0.0], 0.0
+    watch = WheelWatch((0, 0), t)
+    while t < seconds:
+        targets = targets_at(t)
+        problem = watch.problem(targets, tuple(int(c) % 2 ** 32 for c in counts), t)
+        if problem:
+            return problem
+        for _ in range(50):
+            speeds = [v + (target - v) * step / 50 / lag for v, target in zip(speeds, targets)]
+            counts = [c + v * step / 50 for c, v in zip(counts, speeds)]
+        t += step
+    return None
+
+
+@pytest.mark.parametrize("lag", [0.08, 0.12, 0.2])
+@pytest.mark.parametrize("change_at", [0.35, 0.5, 0.52, 0.7, 1.0])
+def test_a_wheel_that_was_told_to_stay_still_gets_time_to_start(lag, change_at):
+    """A pivot on one wheel, replaced by a fast move for both."""
+    assert lagging_car(lambda t: (0, 2200) if t < change_at else (2829, 2829), lag) is None
+
+
+def test_a_dead_wheel_that_is_asked_to_turn_on_and_off_is_still_caught():
+    problem, when = drive(changing_every(0.15, (2400, 2400), (0, 2400)), lambda t: (0, 2400), seconds=3)
+    assert problem and "left" in problem
+    assert when < 1.2

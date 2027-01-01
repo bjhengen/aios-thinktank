@@ -166,10 +166,12 @@ class MotorController:
     def stop(self, reason: str) -> None:
         """End the current move. The car isn't locked, so a later move can start."""
         with self._changed:
-            if self._move:
-                logger.info(f"Stopping: {reason}")
+            moving = self._move is not None
+            if moving:
                 self._move = None
                 self._poke()
+        if moving:  # logged last, because writing to a frozen terminal can hang
+            logger.info(f"Stopping: {reason}")
 
     def heading(self) -> Tuple[float, float]:
         """The signed left and right speeds being asked for, or zeros."""
@@ -225,10 +227,12 @@ class MotorController:
             raise MotorFault(f"the sensor check failed: {e!r}") from e
         if blocked:
             with self._changed:
-                if self._move is move:
-                    logger.warning(f"Blocked: {blocked}")
-                    self._move = None
-            return 0
+                if self._move is not move:
+                    return 0
+                self._move = None
+            wait = self._park()
+            logger.warning(f"Blocked: {blocked}")  # after stopping, because a frozen terminal can hang
+            return wait
 
         if self._watch is None:
             self._watch = WheelWatch(self._rc.counts(), self._now())

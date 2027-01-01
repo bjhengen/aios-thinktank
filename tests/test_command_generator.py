@@ -92,7 +92,7 @@ def test_validate_location_rejects_garbage():
 
 import pytest
 
-from server.command_generator import ParsedResponse
+from server.command_generator import ParsedResponse, SimpleCommandParser
 from shared.drive_config import STOP_DISTANCE_CM, turn_ms
 from shared.protocol import Direction, MotorCommand, SensorData
 
@@ -181,6 +181,16 @@ def test_a_wall_alongside_is_not_reported_as_an_imminent_crash():
     prompt = CommandGenerator().build_prompt("Explore", sensor_data=sensors(sl=180, sr=100))
     assert "Left-Side: 18.0 cm\n" in prompt
     assert "Right-Side: 10.0 cm  ** too close to turn **" in prompt
+
+
+@pytest.mark.parametrize("typed", ["stop", "stop now", "STOP!", "s", "stop 1 2 3"])
+def test_anything_that_starts_with_stop_stops(typed):
+    assert SimpleCommandParser.parse(typed).is_stop
+
+
+@pytest.mark.parametrize("typed", ["forward 2oo", "forward 999", "forward -5", "left 200 long", "", "200,200,7,1", "hello"])
+def test_a_command_that_makes_no_sense_is_refused(typed):
+    assert SimpleCommandParser.parse(typed) is None
 
 
 if __name__ == "__main__":

@@ -231,11 +231,13 @@ class ServerController:
                             bs.commit_direction = None
                             bs.cooldown_frames = CommandGenerator.BOREDOM_COOLDOWN_FRAMES
 
-                    # 2 & 3. Blind / stuck reflexes — only if neither boredom
-                    # nor emergency already overrode
+                    # 2 & 3. Blind / stuck reflexes — unless boredom already
+                    # overrode. They also see emergency stops. The car comes to
+                    # rest inside the emergency distance, so a model that keeps
+                    # driving at a wall would otherwise sit there forever.
                     boredom_fired = any(t.startswith("boredom_commit_")
                                          for t in overrides_applied)
-                    if not boredom_fired and "emergency_stop" not in overrides_applied:
+                    if not boredom_fired:
                         before_blind = parsed.command
                         parsed = self.command_generator.check_and_override_if_blind(parsed, sensor_data)
                         if parsed.command is not before_blind:
@@ -384,18 +386,12 @@ class ServerController:
         logger.info("Commands: forward [speed] [ms], backward ..., left ..., right ..., stop")
         logger.info("Or use numeric format: left_speed,right_speed,left_dir,right_dir,ms")
         logger.info(f"A new command replaces the current move. Every move ends after {MAX_MOVE_MS} ms at most")
-        logger.info("Press Ctrl+C to exit")
+        logger.info("Commands typed while no car is connected are ignored. Press Ctrl+C to exit")
 
         try:
             while self.running:
-                # Get active connection
-                conn = self.network_server.get_active_connection()
-                if not conn:
-                    logger.info("Waiting for car connection...")
-                    time.sleep(1.0)
-                    continue
-
-                # Read command from stdin
+                # Always read what is typed, even with no car. A line left waiting
+                # in the terminal would drive the car as soon as it connects.
                 try:
                     print("\n> ", end='', flush=True)
                     command_str = input()
@@ -404,6 +400,11 @@ class ServerController:
                     command = SimpleCommandParser.parse(command_str)
                     if command is None:
                         print("Invalid command. Try: forward 200, stop, left 150, etc.")
+                        continue
+
+                    conn = self.network_server.get_active_connection()
+                    if not conn or not conn.ready:
+                        print("No car is connected, so that was ignored")
                         continue
 
                     # Send command
@@ -664,11 +665,11 @@ def main():
             no_history=args.no_history,
         )
 
-    # Setup signal handlers for graceful shutdown
+    # Ctrl-C and SIGTERM end the control loop, which sends the car a final stop
     def signal_handler(sig, frame):
-        logger.info("Received shutdown signal")
-        controller.stop()
-        sys.exit(0)
+        for s in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(s, signal.SIG_IGN)  # once is enough; let the final stop go out
+        raise KeyboardInterrupt
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
@@ -692,10 +693,13 @@ def main():
         else:
             controller.run_ai_control(args.goal)
 
+    except KeyboardInterrupt:
+        pass
     except Exception as e:
         logger.error(f"Fatal error: {e}", exc_info=True)
-        controller.stop()
         sys.exit(1)
+    finally:
+        controller.stop()
 
 
 if __name__ == "__main__":

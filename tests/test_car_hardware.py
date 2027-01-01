@@ -231,12 +231,34 @@ def test_the_picture_header_carries_the_readings(session):
     assert (data.fc, data.fl, data.fr, data.rl, data.rr, data.sl, data.sr) == (111, 0, 4000, 1, 5, 6, 7)
 
 
+def test_the_car_settles_before_it_takes_the_next_picture(session, monkeypatch):
+    monkeypatch.setattr(config, "settle_time", 0.6)
+    session.send(MotorCommand.forward(200, 200), session.picture())
+    assert session.moving() and session.still()
+    assert session.picture(timeout=0.4) is None
+    assert session.picture()
+
+
+def test_a_stop_from_the_server_ends_a_move_whatever_picture_it_answers(session):
+    number = session.picture()
+    session.send(MotorCommand.forward(200, 2000), number)
+    assert session.moving()
+    session.send(MotorCommand.stop(), number)
+    assert session.still(within=0.3)
+
+
+def test_the_sensors_facing_the_motion_are_read_first(session):
+    session.send(MotorCommand.forward(200, 2000), session.picture())
+    assert session.moving()
+    assert set(session.car.sensors.watching()) == {'fc', 'fl', 'fr'}
+
+
 # losing things
 
 def test_losing_the_server_stops_the_move_and_the_car_reconnects(session):
     session.send(MotorCommand.forward(200, 2000), session.picture())
     assert session.moving()
-    session.conn.stop()
+    threading.Thread(target=session.conn.stop, daemon=True).start()
     assert session.still(within=0.4)
     assert wait_for(lambda: session.server.get_active_connection() not in (None, session.conn), 3)
 
