@@ -198,7 +198,8 @@ class CarHardware:
                     return False
                 while self.motors.busy:
                     time.sleep(0.02)
-                if self.motors.fault:
+                if self.motors.fault or self.motors.failed_start:
+                    logger.error(f"{name} didn't pass: {self.motors.fault or self.motors.failed_start}")
                     return False
                 time.sleep(0.5)
         finally:

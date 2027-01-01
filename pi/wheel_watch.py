@@ -20,6 +20,9 @@ LEAST_SHARE = 0.2      # a wheel covering less than this share of what was asked
 LEAST_ASKED = 300      # counts a wheel must have been asked for before it is judged
 WRONG_WAY = 100        # counts backward that can't be play in the gears
 SAMPLES_KEPT = 400     # about 20 seconds
+GOOD_SHARE = 0.5       # a wheel that has covered this share since it set off has started
+
+NOT_TURNING = "isn't turning, or its encoder isn't counting"
 
 
 class Sample(NamedTuple):
@@ -38,11 +41,19 @@ class WheelWatch:
 
     It carries on when one move replaces another, so a stream of new commands
     can't keep starting the checks over.
+
+    The RoboClaw sometimes misreads the current and holds a motor still as it
+    sets off. So a wheel that stops before it is properly under way is only a
+    failed start, and one that stops later is a fault.
     """
 
     def __init__(self, counts: Tuple[int, int], now: float):
         self._last = counts
-        self._history = [deque([Sample(now, 0, 0, 0, 0, 0)], maxlen=SAMPLES_KEPT) for _ in SIDES]
+        rest = Sample(now, 0, 0, 0, 0, 0)
+        self._history = [deque([rest], maxlen=SAMPLES_KEPT) for _ in SIDES]
+        self._set_off = [rest, rest]        # when each wheel was last told to start or reverse
+        self._under_way = [False, False]
+        self.failed_start = False           # what problem() last found was only a failed start
 
     def problem(self, targets: Tuple[float, float], counts: Tuple[int, int], now: float) -> Optional[str]:
         """
@@ -55,16 +66,41 @@ class WheelWatch:
         """
         changes = [count_change(a, b) for a, b in zip(self._last, counts)]
         self._last = counts
-        for side, history, target, change in zip(SIDES, self._history, targets, changes):
+        for i, (side, history, target, change) in enumerate(zip(SIDES, self._history, targets, changes)):
             last = history[-1]
             elapsed = now - last.time
             history.append(Sample(now, target, last.asked + abs(last.target) * elapsed,
                                   last.asking + (elapsed if last.target else 0),
                                   last.turned + abs(change), last.net + change))
+            if target * last.target <= 0:
+                self._set_off[i], self._under_way[i] = history[-1], False
+            elif history[-1].asking - self._set_off[i].asking >= SETTLING_TIME and self._started(i):
+                self._under_way[i] = True
             fault = self._judge(history)
             if fault:
+                self.failed_start = fault == NOT_TURNING and not self._under_way[i]
                 return f"the {side} wheel {fault}"
         return None
+
+    def _started(self, i: int) -> bool:
+        """True if this wheel has covered enough ground since it set off."""
+        now, then = self._history[i][-1], self._set_off[i]
+        asked = now.asked - then.asked
+        return asked >= LEAST_ASKED and now.turned - then.turned >= GOOD_SHARE * asked
+
+    def _every_turning_wheel(self, test) -> bool:
+        wheels = [i for i in (0, 1) if self._history[i][-1].target]
+        return bool(wheels) and all(map(test, wheels))
+
+    @property
+    def good_start(self) -> bool:
+        """True if every wheel that should be turning has started. For judging a move that has ended."""
+        return self._every_turning_wheel(self._started)
+
+    @property
+    def under_way(self) -> bool:
+        """True once every wheel has been going long enough that stopping would be a fault."""
+        return self._every_turning_wheel(lambda i: self._under_way[i])
 
     @staticmethod
     def _judge(history) -> Optional[str]:
@@ -92,5 +128,5 @@ class WheelWatch:
         then = latest(lambda s: now.asking - s.asking >= TURNING_WINDOW - 1e-6
                       and now.asked - s.asked >= LEAST_ASKED)
         if then and now.turned - then.turned < LEAST_SHARE * (now.asked - then.asked):
-            return "isn't turning, or its encoder isn't counting"
+            return NOT_TURNING
         return None

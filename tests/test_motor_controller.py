@@ -328,8 +328,9 @@ def test_losing_usb_and_getting_it_back_leaves_the_car_locked(error, moving):
 def test_missing_encoder_counts_stop_and_lock_the_car(wheel):
     r = Rig().connect()
     r.port.encoder_wires[wheel] = 0
-    r.motors.move(MotorCommand.forward(200, 2000))
-    r.run(0.5)
+    for _ in range(2):  # the first time could be a failed start
+        r.motors.move(MotorCommand.forward(200, 2000))
+        r.run(0.5)
     assert_locked(r, ("left", "right")[wheel])
 
 
@@ -380,10 +381,268 @@ def test_a_low_battery_warning_does_not_lock_the_car():
 def test_a_wheel_fault_mentions_what_the_board_was_warning_about():
     r = Rig().connect()
     r.port.extra_status = 0x080000
-    r.port.encoder_wires[0] = 0
     r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(1)
+    r.port.encoder_wires[0] = 0
     r.run(0.5)
     assert "battery voltage low" in r.motors.fault
+
+
+# Ordinary starts and stops set these on the real board (January 1, 2027), from false current readings.
+FALSE_CURRENT_FLAGS = 0xC0033000
+
+
+def test_false_current_warnings_stay_out_of_the_log_and_the_reason(caplog):
+    r = Rig().connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    for i in range(20):  # they come and go all through a move
+        r.port.extra_status = FALSE_CURRENT_FLAGS if i % 2 else 0
+        r.run(0.05)
+    assert not r.still and r.motors.fault is None
+    r.port.extra_status = FALSE_CURRENT_FLAGS
+    r.port.encoder_wires[0] = 0
+    r.run(0.5)
+    assert "left wheel" in r.motors.fault
+    assert "limit" not in r.motors.fault and "current" not in r.motors.fault
+    assert "limit" not in caplog.text and "current" not in caplog.text
+
+
+def test_a_real_warning_is_logged_once_even_while_false_ones_flicker(caplog):
+    r = Rig().connect()
+    for i in range(20):
+        r.port.extra_status = 0x080000 | (FALSE_CURRENT_FLAGS if i % 2 else 0)
+        r.run(0.2)
+    assert caplog.text.count("battery voltage low") == 1
+
+
+# the alarms every power-on leaves behind: one status reading shows them, then they're gone
+
+JUST_STARTED = 0x20000000
+
+
+def test_old_alarms_from_power_on_do_not_stop_it_from_starting():
+    r = Rig()
+    r.port.latched_flags = JUST_STARTED | 0x03073000 | 0x0040
+    assert r.connect().motors.fault is None
+
+
+def test_a_fault_that_is_still_there_after_power_on_does():
+    r = Rig()
+    r.port.latched_flags = JUST_STARTED | 0x03073000
+    r.port.extra_status = 0x0040
+    with pytest.raises(Problem, match="left motor driver fault"):
+        r.connect()
+
+
+# a wheel that doesn't start: once is forgiven, twice in a row locks the car
+
+def failed_start(r, wheel=1, command=None):
+    """The board holds one motor still because it misreads the current."""
+    r.port.false_overcurrent[wheel] = True
+    r.motors.move(command or MotorCommand.forward(200, 2000))
+    r.run(0.5)
+    r.port.false_overcurrent[wheel] = False
+
+
+def good_start(r, command=None):
+    r.motors.move(command or MotorCommand.forward(200, 1000))
+    r.run(1.2)
+    assert r.still and r.motors.fault is None
+
+
+def test_one_failed_start_ends_the_move_but_does_not_lock_the_car():
+    r = Rig().connect()
+    failed_start(r)
+    assert r.still and not r.motors.busy and r.motors.fault is None
+    assert "right" in r.motors.failed_start
+    r.run(2)
+    assert r.still, "it waits for a new command, because the car has swung round"
+    r.motors.move(MotorCommand.forward(200, 1000))
+    r.run(0.2)
+    assert min(r.wheels) > 0
+
+
+@pytest.mark.parametrize("first,second", [(1, 1), (0, 1)])
+def test_a_second_failed_start_in_a_row_locks_the_car(first, second):
+    r = Rig().connect()
+    failed_start(r, first)
+    failed_start(r, second)
+    assert_locked(r, ("left", "right")[second])
+
+
+@pytest.mark.parametrize("command", [
+    MotorCommand.forward(200, 1000), MotorCommand.rotate_left(200, 250), MotorCommand.forward(200, 0)])
+def test_any_good_start_wipes_the_slate_clean(command):
+    r = Rig().connect()
+    for _ in range(3):
+        failed_start(r)
+        assert r.motors.failed_start
+        r.motors.move(command)
+        r.run(2.2)
+        assert r.motors.fault is None and r.motors.failed_start is None
+
+
+def test_a_good_start_counts_even_if_the_car_never_parks_before_the_next_one():
+    """In manual mode one move can replace another without a stop in between."""
+    r = Rig().connect()
+    failed_start(r)
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(1)
+    failed_start(r, command=MotorCommand.backward(200, 2000))
+    assert r.motors.fault is None and r.motors.failed_start
+
+
+def test_a_move_too_short_to_judge_does_not_wipe_it_clean():
+    r = Rig().connect()
+    failed_start(r)
+    r.port.false_overcurrent[1] = True
+    r.motors.move(MotorCommand.forward(200, 100))
+    r.run(0.3)
+    assert r.motors.failed_start
+    failed_start(r)
+    assert_locked(r, "right")
+
+
+def test_a_wheel_that_stops_partway_through_a_move_locks_the_car_at_once():
+    r = Rig().connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(1)
+    r.port.false_overcurrent[0] = True
+    r.run(0.5)
+    assert_locked(r, "left")
+
+
+def test_a_wheel_that_keeps_cutting_out_early_locks_the_car():
+    r = Rig().connect()
+    for _ in range(2):
+        r.motors.move(MotorCommand.forward(200, 2000))
+        r.run(0.25)
+        r.port.false_overcurrent[1] = True
+        r.run(0.5)
+        r.port.false_overcurrent[1] = False
+    assert_locked(r, "right")
+
+
+def test_a_failed_start_is_logged_with_the_boards_own_code(caplog):
+    r = Rig().connect()
+    failed_start(r)
+    assert "didn't start" in caplog.text and "0x00020000" in caplog.text
+
+
+# the board can accept a stop and keep the power on, as it did on January 1, 2027
+
+def ignore_stops(r, yes=True):
+    r.port.s["iregen"] = [0, 0] if yes else [1500, 1500]
+
+
+def assert_power_warning(r, reason=""):
+    assert reason in r.motors.fault
+    assert "SWITCH THE POWER OFF" in r.motors.fault
+
+
+@pytest.mark.parametrize("how", ["ends", "told to", "blocked"])
+def test_a_stop_the_board_ignores_locks_the_car_and_says_to_use_the_switch(how, caplog):
+    blocked = []
+    r = Rig(guard=lambda left, right: "a wall" if blocked else None).connect()
+    r.motors.move(MotorCommand.forward(200, 400 if how == "ends" else 2000))
+    r.run(0.35)
+    ignore_stops(r)
+    if how == "told to":
+        r.motors.stop("test")
+    elif how == "blocked":
+        blocked.append(1)
+    r.run(0.15)
+    assert r.motors.busy and not r.still, "busy must stay true while the motors have power"
+    r.run(0.3)
+    assert_power_warning(r, "ignored a stop")
+    assert "SWITCH THE POWER OFF" in caplog.text
+    assert r.motors.move(MotorCommand.forward(200, 500)) is False
+    ignore_stops(r, False)
+    r.run(0.3)
+    assert r.still, "it must keep sending the stop"
+
+
+def test_a_board_that_ignores_stops_cannot_start_the_program():
+    r = Rig()
+    r.port.target = [4000, 0]
+    real = r.port._apply
+    r.port._apply = lambda cmd, d: cmd == 34 or real(cmd, d)
+    with pytest.raises(Problem, match="SWITCH THE POWER OFF"):
+        r.connect()
+
+
+def test_a_lock_that_leaves_the_power_on_says_so(caplog):
+    r = Rig().connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(0.5)
+    ignore_stops(r)
+    r.port.extra_status = 0x0040
+    r.run(0.1)
+    assert "left motor driver fault" in r.motors.fault and "SWITCH" not in r.motors.fault
+    r.run(1)
+    assert_power_warning(r, "left motor driver fault")
+    assert caplog.text.count("SWITCH THE POWER OFF") == 1
+
+
+class SlowToObey(FakePort):
+    """Takes a moment to cut the power after a stop, like the real board."""
+    takes = 0.07
+    _off_at = None
+
+    def _apply(self, cmd, d):
+        if cmd == 34 and not any(d) and any(self.target):
+            if self._off_at is None:
+                self._off_at = self.clock.now + self.takes
+            if self.clock.now < self._off_at:
+                self.mode = ["duty", "duty"]
+                return True
+        self._off_at = None
+        return super()._apply(cmd, d)
+
+
+def test_a_normal_stop_is_given_time_and_busy_lasts_until_the_power_is_off():
+    r = Rig(port_type=SlowToObey).connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(0.5)
+    r.motors.stop("test")
+    r.run(0.04)
+    assert r.motors.busy and not r.still
+    r.run(0.1)
+    assert r.still and not r.motors.busy and r.motors.fault is None
+
+
+def test_a_new_move_waits_until_the_last_stop_has_worked():
+    r = Rig(port_type=SlowToObey).connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(0.5)
+    r.motors.stop("test")
+    r.motors.step()
+    r.motors.move(MotorCommand.backward(200, 1000))
+    r.motors.step()
+    assert r.port.mode == ["duty", "duty"], "the new move went out before the stop had worked"
+    r.run(0.2)
+    assert max(r.wheels) < 0
+
+
+def test_new_moves_cannot_hide_a_stop_the_board_ignores():
+    r = Rig().connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(0.5)
+    ignore_stops(r)
+    r.motors.stop("test")
+    for _ in range(10):
+        r.run(0.05)
+        r.motors.move(MotorCommand.forward(200, 2000))
+    assert_power_warning(r, "ignored a stop")
+
+
+def test_the_estop_is_named_even_if_the_board_still_reports_power():
+    r = Rig(port_type=RefusesWhenStopped).connect()
+    r.motors.move(MotorCommand.forward(200, 2000))
+    r.run(0.5)
+    r.port.estop_latched = True
+    r.run(1)
+    assert r.motors.fault == "the e-stop was pressed"
 
 
 def test_a_bug_in_the_sensor_rules_stops_and_locks_the_car():
@@ -600,6 +859,34 @@ def test_the_closing_flag_alone_stops_the_motors(live):
     time.sleep(0.2)
     motors.closing = True
     assert wait_for(lambda: still(port), 0.3)
+
+
+def test_a_stop_that_never_arrived_does_not_count_just_because_the_power_reads_zero():
+    """A wheel that has only just been told to go can still read 0."""
+    r = Rig(port_type=RefusesWhenStopped).connect()
+    r.port._apply = lambda cmd, d: False
+    assert r.motors._try_to_stop() is None
+    del r.port._apply
+    assert r.motors._try_to_stop() is True
+    r.port.estop_latched = True
+    assert r.motors._try_to_stop() is True, "the e-stop holds the motors even if the board refuses"
+
+
+def test_closing_says_so_if_the_motors_keep_their_power(live, caplog):
+    motors, port = live()
+    motors.move(MotorCommand.forward(200, 2000))
+    time.sleep(0.2)
+    port.s["iregen"] = [0, 0]
+    motors.cleanup()
+    assert "SWITCH THE POWER OFF" in caplog.text
+
+
+def test_closing_normally_says_nothing_of_the_kind(live, caplog):
+    motors, port = live()
+    motors.move(MotorCommand.forward(200, 2000))
+    time.sleep(0.2)
+    motors.cleanup()
+    assert still(port) and "SWITCH" not in caplog.text
 
 
 def test_closing_keeps_trying_through_a_bad_moment(live):

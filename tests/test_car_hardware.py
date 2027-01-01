@@ -253,6 +253,21 @@ def test_the_sensors_facing_the_motion_are_read_first(session):
     assert set(session.car.sensors.watching()) == {'fc', 'fl', 'fr'}
 
 
+# a wheel that doesn't start
+
+def test_after_a_failed_start_the_car_looks_again_before_it_moves(session):
+    session.port.false_overcurrent[1] = True
+    first = session.picture()
+    session.send(MotorCommand.forward(200, 2000), first)
+    second = session.picture(timeout=1.5)
+    assert second and second != first
+    assert session.still(0) and session.car.motors.fault is None
+    session.port.false_overcurrent[1] = False
+    session.send(MotorCommand.forward(200, 1000), second)
+    assert session.moving() and session.picture()
+    assert session.car.motors.failed_start is None
+
+
 # losing things
 
 def test_losing_the_server_stops_the_move_and_the_car_reconnects(session):
@@ -353,6 +368,15 @@ def test_the_motors_are_never_opened_if_the_sensors_fail():
     with pytest.raises(ZeroDivisionError):
         car.setup()
     assert not opened
+    car.cleanup()
+
+
+def test_the_motor_test_does_not_pass_if_a_wheel_did_not_start():
+    car = CarHardware(simulate=True)
+    car.motors.setup()
+    car.motors._port.false_overcurrent[0] = True
+    assert car.test_motors(ask=lambda prompt: "up", seconds=0.5) is False
+    assert car.motors.fault is None, "one failed start doesn't lock the car"
     car.cleanup()
 
 
