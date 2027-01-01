@@ -1,299 +1,309 @@
 """
-Motor controller for Raspberry Pi robot car.
+Drives the two motors through the RoboClaw.
 
-Handles direct GPIO control of 4 DC motors through 2x L298N drivers.
-Includes dead rear-left motor compensation with per-motor speed control.
+One thread does all the talking to the RoboClaw. Everything else asks it to
+move or stop, and those calls return at once. That way two messages can't mix,
+and a stop never has to wait for anything longer than one failed read.
+
+If the e-stop is pressed, USB drops out, or a motor misbehaves, the car locks:
+it stops and refuses every command until the program is started again.
 """
 
+import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional, Tuple
 
-try:
-    import RPi.GPIO as GPIO
-except ImportError:
-    GPIO = None
-
-from shared.protocol import MotorCommand, Direction
+from shared.drive_config import MAX_MOVE_MS, speed_to_counts
+from shared.protocol import Direction, MotorCommand
 from shared.utils import setup_logging
-from pi.config import config
+from pi.roboclaw_lib import FAULTS, WARNINGS, Bench, CommError, Problem, RoboClaw, choose_port
+from pi.sim_roboclaw import SimulatedPort
+from pi.wheel_watch import WheelWatch
 
 
 logger = setup_logging(__name__)
 
+ESTOP_BIT = 0x0001
+PORT_TIMEOUT = 0.05  # seconds. A failed exchange is three tries, so about 0.15 s
 
-@dataclass
-class CompensatedCommand:
-    """Per-motor speeds and directions after compensation."""
-    fl_speed: int
-    fl_dir: Direction
-    fr_speed: int
-    fr_dir: Direction
-    rl_speed: int
-    rl_dir: Direction
-    rr_speed: int
-    rr_dir: Direction
-    duration_ms: int
+# Takes signed left and right speeds. Returns why the car may not move that way, or None.
+Guard = Callable[[float, float], Optional[str]]
+
+
+class MotorFault(Exception):
+    """Something is wrong with the motors or the RoboClaw."""
+
+
+@dataclass(eq=False)
+class Move:
+    """One move in progress. Speeds are counts per second, forward positive."""
+    left: float
+    right: float
+    ends: float
+
+
+def open_roboclaw_port():
+    """Find the RoboClaw by its USB id and open it."""
+    import serial
+    from serial.tools import list_ports
+    name = choose_port([(p.device, p.vid) for p in list_ports.comports()])
+    logger.info(f"RoboClaw found on {name}")
+    return serial.Serial(name, 115200, timeout=PORT_TIMEOUT, write_timeout=0.1, exclusive=True)
+
+
+def wheel_targets(command: MotorCommand) -> Tuple[float, float]:
+    """Signed counts per second for each wheel."""
+    sign = {Direction.FORWARD: 1, Direction.BACKWARD: -1, Direction.STOP: 0}
+    return (sign[command.left_dir] * speed_to_counts(command.left_speed),
+            sign[command.right_dir] * speed_to_counts(command.right_speed))
 
 
 class MotorController:
-    """
-    Controls 4 DC motors using GPIO pins.
+    """Controls the left and right motors. Safe to use from any thread."""
 
-    Mecanum wheel configuration: FL, FR, RL, RR.
-    Supports dead-RL motor compensation with per-motor speed factors.
-    """
+    MOVING_STEP = 0.05  # seconds between rounds while moving
+    PARKED_STEP = 0.2   # and while parked, to notice the e-stop or lost USB
 
-    def __init__(self, simulate: bool = False):
-        self.simulate = simulate or (GPIO is None)
-        self.pwm_objects = {}
-        self.last_command_time = time.time()
-        self.initialized = False
+    def __init__(self, guard: Guard, simulate: bool = False, open_port: Callable = None,
+                 now: Callable[[], float] = time.monotonic):
+        """
+        Args:
+            guard: asked before every drive message whether the way is clear
+            simulate: use a simulated RoboClaw
+            open_port: returns the port to use, for tests
+            now: clock to use, for tests
+        """
+        self._guard = guard
+        self._open_port = open_port or (SimulatedPort if simulate else open_roboclaw_port)
+        self._now = now
+        self._port = self._rc = self._thread = None
 
-        if self.simulate:
-            logger.warning("Running in SIMULATION mode - no actual GPIO control")
-        else:
-            logger.info("Initializing GPIO for motor control")
+        self._changed = threading.Condition()  # guards the fields below
+        self._move: Optional[Move] = None
+        self._parked = True    # a stop has been sent since the last move
+        self._poked = False    # there is news for the motor thread
+        self.fault: Optional[str] = None  # why the car is locked
+
+        # A plain flag, so a signal handler can set it without taking a lock.
+        self.closing = False
+
+        # Used only by the motor thread
+        self._watch: Optional[WheelWatch] = None
+        self._watched_move: Optional[Move] = None
+        self._warnings = 0
+
+    # ---- starting and finishing ----
 
     def setup(self) -> None:
-        """Set up GPIO pins for motor control."""
-        if self.simulate:
-            logger.info("Simulated GPIO setup complete")
-            if config.rl_motor_dead:
-                logger.info("RL motor compensation ENABLED (dead motor)")
-            self.initialized = True
-            return
+        """Connect to the RoboClaw and start the motor thread. Raises if it isn't safe to drive."""
+        self.connect()
+        self._thread = threading.Thread(target=self._run, name="motors", daemon=True)
+        self._thread.start()
 
-        if GPIO is None:
-            raise RuntimeError("RPi.GPIO not available - are you on a Raspberry Pi?")
-
+    def connect(self) -> None:
+        """Open the port and check the RoboClaw is ready."""
+        self._port = self._open_port()
+        rc = RoboClaw(self._port)
         try:
-            GPIO.setmode(GPIO.BCM)
-            GPIO.setwarnings(False)
-
-            pins = [
-                config.fl_forward, config.fl_backward,
-                config.fr_forward, config.fr_backward,
-                config.rl_forward, config.rl_backward,
-                config.rr_forward, config.rr_backward,
-            ]
-
-            for pin in pins:
-                GPIO.setup(pin, GPIO.OUT)
-                GPIO.output(pin, GPIO.LOW)
-
-            pwm_pins = [config.fl_pwm, config.fr_pwm, config.rl_pwm, config.rr_pwm]
-            for pin in pwm_pins:
-                GPIO.setup(pin, GPIO.OUT)
-                pwm = GPIO.PWM(pin, config.pwm_frequency)
-                pwm.start(0)
-                self.pwm_objects[pin] = pwm
-
-            self.initialized = True
-            if config.rl_motor_dead:
-                logger.info("RL motor compensation ENABLED (dead motor)")
-            logger.info("GPIO setup complete")
-
-        except Exception as e:
-            logger.error(f"Failed to setup GPIO: {e}")
+            status = rc.status()
+            if status & ESTOP_BIT:
+                raise Problem("The e-stop is on. Turn the car's power switch off and on, "
+                              "then start this program again.")
+            faults = [text for bit, text in FAULTS.items() if status & bit]
+            if faults:
+                raise Problem("The RoboClaw reports: " + ", ".join(faults))
+            # The bench script decides what the safe settings are.
+            wrong = [name for name, current, wanted, _ in Bench(rc)._wanted() if current != wanted]
+            if wrong:
+                raise Problem("The RoboClaw's settings aren't safe to drive with: " + ", ".join(wrong) +
+                              ". Run the setup step in software/roboclaw/roboclaw_bench.py.")
+            rc.drive_power(0, 0)
+            logger.info(f"RoboClaw ready, battery {rc.volts():.1f}V")
+        except BaseException as e:
+            self._port.close()
+            if isinstance(e, CommError):
+                raise Problem(f"The RoboClaw isn't answering ({e}). Is the car's power switch on?") from e
             raise
+        self._rc = rc
 
     def cleanup(self) -> None:
-        """Clean up GPIO resources."""
-        if self.simulate:
+        """Stop the motors, end the motor thread and close the port."""
+        self.closing = True
+        if self._rc is None:
             return
+        if self._thread:
+            with self._changed:
+                self._changed.notify_all()
+            self._thread.join(timeout=3)
+            if self._thread.is_alive():
+                logger.error("The motor thread didn't finish. If the wheels are turning, press the e-stop.")
+        self._port.close()
+        self._rc = None
 
-        logger.info("Cleaning up GPIO")
-        for pwm in self.pwm_objects.values():
-            pwm.stop()
-        if GPIO:
-            GPIO.cleanup()
-        self.initialized = False
+    # ---- asking for things, from any thread ----
 
-    def _compensate_command(self, command: MotorCommand) -> CompensatedCommand:
+    def move(self, command: MotorCommand) -> bool:
         """
-        Apply per-motor speed compensation.
+        Start a move, replacing any current one. Returns at once.
 
-        Always applies compensation factors to handle weight distribution
-        and motor differences. When rl_motor_dead is True, comp_rl=0.0
-        disables that motor entirely.
+        The move ends after its duration, or after MAX_MOVE_MS if that is sooner
+        or the duration is 0. Returns False if the car is locked or shutting down.
         """
-        fl = min(255, int(command.left_speed * config.comp_fl))
-        rl = min(255, int(command.left_speed * config.comp_rl))
-        fr = min(255, int(command.right_speed * config.comp_fr))
-        rr = min(255, int(command.right_speed * config.comp_rr))
+        left, right = wheel_targets(command)
+        if not left and not right:
+            self.stop("told to stop")
+            return True
+        seconds = min(command.duration_ms or MAX_MOVE_MS, MAX_MOVE_MS) / 1000
+        with self._changed:
+            if self.fault or self.closing or self._rc is None:
+                logger.warning(f"Not moving: {self.fault or 'the motors are off'}")
+                return False
+            self._move = Move(left, right, self._now() + seconds)
+            self._parked = False
+            self._poke()
+        return True
 
-        return CompensatedCommand(
-            fl_speed=fl, fl_dir=command.left_dir,
-            fr_speed=fr, fr_dir=command.right_dir,
-            rl_speed=rl, rl_dir=command.left_dir,
-            rr_speed=rr, rr_dir=command.right_dir,
-            duration_ms=command.duration_ms,
-        )
+    def stop(self, reason: str) -> None:
+        """End the current move. The car isn't locked, so a later move can start."""
+        with self._changed:
+            if self._move:
+                logger.info(f"Stopping: {reason}")
+                self._move = None
+                self._poke()
 
-    def execute_command(self, command: MotorCommand) -> None:
-        """
-        Execute a motor command with per-motor compensation.
+    def heading(self) -> Tuple[float, float]:
+        """The signed left and right speeds being asked for, or zeros."""
+        with self._changed:
+            return (self._move.left, self._move.right) if self._move else (0, 0)
 
-        If duration_ms > 0, runs for that duration then stops.
-        If duration_ms == 0, runs until next command or watchdog timeout.
-        """
-        if not self.initialized:
-            logger.error("Motor controller not initialized")
-            return
+    @property
+    def busy(self) -> bool:
+        """True from the start of a move until the RoboClaw has been told to stop."""
+        with self._changed:
+            return not self._parked and self.fault is None
 
-        self.last_command_time = time.time()
-        comp = self._compensate_command(command)
+    def _poke(self) -> None:
+        """Have the motor thread act now. Call with the lock held."""
+        self._poked = True
+        self._changed.notify_all()
 
-        if self.simulate:
-            logger.info(f"[SIM] Executing: FL={comp.fl_speed} FR={comp.fr_speed} "
-                        f"RL={comp.rl_speed} RR={comp.rr_speed} "
-                        f"dirs={comp.fl_dir.name},{comp.fr_dir.name} "
-                        f"dur={comp.duration_ms}ms")
-            if comp.duration_ms > 0:
-                time.sleep(comp.duration_ms / 1000.0)
-                logger.info("[SIM] Duration complete, stopping")
-            return
+    # ---- the motor thread ----
 
+    def _run(self) -> None:
         try:
-            self._set_single_motor(config.fl_forward, config.fl_backward,
-                                   config.fl_pwm, comp.fl_speed, comp.fl_dir)
-            self._set_single_motor(config.fr_forward, config.fr_backward,
-                                   config.fr_pwm, comp.fr_speed, comp.fr_dir)
-            self._set_single_motor(config.rl_forward, config.rl_backward,
-                                   config.rl_pwm, comp.rl_speed, comp.rl_dir)
-            self._set_single_motor(config.rr_forward, config.rr_backward,
-                                   config.rr_pwm, comp.rr_speed, comp.rr_dir)
+            while not self.closing:
+                wait = self.step()
+                with self._changed:
+                    if wait > 0 and not self._poked and not self.closing:
+                        self._changed.wait(wait)
+        finally:
+            self._final_stop()
 
-            logger.debug(f"Executed: FL={comp.fl_speed} FR={comp.fr_speed} "
-                         f"RL={comp.rl_speed} RR={comp.rr_speed}")
+    def step(self) -> float:
+        """
+        One round with the RoboClaw: drive or stop, then check that all is well.
 
-            if comp.duration_ms > 0:
-                time.sleep(comp.duration_ms / 1000.0)
-                self._stop_all_motors()
-                logger.debug(f"Duration complete ({comp.duration_ms}ms), stopped")
-
-        except Exception as e:
-            logger.error(f"Error executing command: {e}")
-            self.emergency_stop()
-
-    def _set_single_motor(self, fwd_pin: int, bwd_pin: int,
-                          pwm_pin: int, speed: int, direction: Direction) -> None:
-        """Set a single motor's direction and speed."""
-        if direction == Direction.FORWARD:
-            GPIO.output(fwd_pin, GPIO.HIGH)
-            GPIO.output(bwd_pin, GPIO.LOW)
-        elif direction == Direction.BACKWARD:
-            GPIO.output(fwd_pin, GPIO.LOW)
-            GPIO.output(bwd_pin, GPIO.HIGH)
-        else:  # STOP
-            GPIO.output(fwd_pin, GPIO.LOW)
-            GPIO.output(bwd_pin, GPIO.LOW)
-            speed = 0
-
-        duty_cycle = (speed / 255.0) * 100.0
-        if pwm_pin in self.pwm_objects:
-            self.pwm_objects[pwm_pin].ChangeDutyCycle(duty_cycle)
-
-    def _set_motor_group(self,
-                         forward_pins: list,
-                         backward_pins: list,
-                         pwm_pins: list,
-                         speed: int,
-                         direction: Direction) -> None:
-        """Set a group of motors (used by emergency_stop and test_motors)."""
-        if direction == Direction.FORWARD:
-            for pin in forward_pins:
-                GPIO.output(pin, GPIO.HIGH)
-            for pin in backward_pins:
-                GPIO.output(pin, GPIO.LOW)
-        elif direction == Direction.BACKWARD:
-            for pin in forward_pins:
-                GPIO.output(pin, GPIO.LOW)
-            for pin in backward_pins:
-                GPIO.output(pin, GPIO.HIGH)
-        else:
-            for pin in forward_pins + backward_pins:
-                GPIO.output(pin, GPIO.LOW)
-            speed = 0
-
-        duty_cycle = (speed / 255.0) * 100.0
-        for pin in pwm_pins:
-            if pin in self.pwm_objects:
-                self.pwm_objects[pin].ChangeDutyCycle(duty_cycle)
-
-    def _stop_all_motors(self) -> None:
-        """Stop all motors (internal helper, no warning log)."""
+        Only the motor thread calls this. Returns how long to wait before the next round.
+        """
+        with self._changed:
+            self._poked = False
+            if self.fault or self.closing or (self._move and self._now() >= self._move.ends):
+                self._move = None
+            move = self._move
         try:
-            pins = [
-                config.fl_forward, config.fl_backward,
-                config.fr_forward, config.fr_backward,
-                config.rl_forward, config.rl_backward,
-                config.rr_forward, config.rr_backward,
-            ]
-            for pin in pins:
-                GPIO.output(pin, GPIO.LOW)
-            for pwm in self.pwm_objects.values():
-                pwm.ChangeDutyCycle(0)
-        except Exception as e:
-            logger.error(f"Error stopping motors: {e}")
+            if self.fault:
+                return self._hold_locked()
+            return self._drive(move) if move else self._park()
+        except Exception as e:  # a vanished USB port can raise almost anything
+            self._lock_car(e)
+            return self.PARKED_STEP
 
-    def emergency_stop(self) -> None:
-        """Immediately stop all motors."""
-        logger.warning("EMERGENCY STOP")
-
-        if self.simulate:
-            logger.info("[SIM] All motors stopped")
-            return
-
+    def _drive(self, move: Move) -> float:
         try:
-            pins = [
-                config.fl_forward, config.fl_backward,
-                config.fr_forward, config.fr_backward,
-                config.rl_forward, config.rl_backward,
-                config.rr_forward, config.rr_backward,
-            ]
-            for pin in pins:
-                GPIO.output(pin, GPIO.LOW)
-            for pwm in self.pwm_objects.values():
-                pwm.ChangeDutyCycle(0)
+            blocked = self._guard(move.left, move.right)
         except Exception as e:
-            logger.error(f"Error during emergency stop: {e}")
+            raise MotorFault(f"the sensor check failed: {e!r}") from e
+        if blocked:
+            with self._changed:
+                if self._move is move:
+                    logger.warning(f"Blocked: {blocked}")
+                    self._move = None
+            return 0
 
-    def check_watchdog(self) -> None:
-        """Stop motors if no command received within watchdog timeout."""
-        if not self.initialized:
-            return
+        if self._watched_move is not move:
+            now = self._now()
+            rolling = self._watch.speeds(now) if self._watch else (0, 0)
+            self._watch = WheelWatch((move.left, move.right), self._rc.counts(), now, rolling)
+            self._watched_move = move
 
-        time_since_command = time.time() - self.last_command_time
-        if time_since_command > config.watchdog_timeout:
-            logger.warning(f"Watchdog timeout ({time_since_command:.1f}s) - stopping motors")
-            self.emergency_stop()
-            self.last_command_time = time.time()
+        if self._move is not move or self.closing:
+            return 0
+        self._rc.drive_speed(move.left, move.right)
+        if self._move is not move:
+            return 0  # stopped while that was being sent, so go and stop
 
-    def test_motors(self) -> None:
-        """Run a test sequence to verify motors work."""
-        logger.info("Starting motor test sequence...")
+        self._check_status()
+        problem = self._watch.problem(self._rc.counts(), self._now())
+        if problem:
+            hint = self._warning_text(self._warnings)
+            raise MotorFault(problem + (f" (the RoboClaw also says: {hint})" if hint else ""))
+        return max(0, min(self.MOVING_STEP, move.ends - self._now()))
 
-        if not self.initialized:
-            logger.error("Cannot test - not initialized")
-            return
+    def _park(self) -> float:
+        self._rc.drive_power(0, 0)  # doesn't depend on the encoders
+        with self._changed:
+            if self._move is None:
+                self._parked = True
+                self._changed.notify_all()
+        self._check_status()
+        return self.PARKED_STEP
 
-        test_speed = 150
-        test_duration = 1.0
+    def _check_status(self) -> None:
+        status = self._rc.status()
+        if status & ESTOP_BIT:
+            raise MotorFault("the e-stop was pressed")
+        faults = [text for bit, text in FAULTS.items() if status & bit]
+        if faults:
+            raise MotorFault("the RoboClaw reports " + ", ".join(faults))
+        if self._warning_text(status) and status != self._warnings:
+            logger.warning("RoboClaw: " + self._warning_text(status))
+        self._warnings = status
 
-        tests = [
-            ("Forward", MotorCommand.forward(test_speed)),
-            ("Backward", MotorCommand.backward(test_speed)),
-            ("Rotate Left", MotorCommand.rotate_left(test_speed)),
-            ("Rotate Right", MotorCommand.rotate_right(test_speed)),
-        ]
+    @staticmethod
+    def _warning_text(status: int) -> str:
+        return ", ".join(text for bit, text in WARNINGS.items() if status & bit)
 
-        for name, command in tests:
-            logger.info(f"Testing: {name}")
-            self.execute_command(command)
-            time.sleep(test_duration)
-            self.emergency_stop()
-            time.sleep(0.5)
+    def _lock_car(self, error: Exception) -> None:
+        """Stop for good. Only starting the program again clears this."""
+        with self._changed:
+            self._move = None
+            self.fault = str(error) if isinstance(error, MotorFault) else "lost contact with the RoboClaw"
+            self._changed.notify_all()
+        self._send_stop()
+        if not isinstance(error, MotorFault):
+            try:  # a board with the e-stop on may refuse drive commands
+                if self._rc.status() & ESTOP_BIT:
+                    self.fault = "the e-stop was pressed"
+            except Exception:
+                pass
+        logger.error(f"CAR LOCKED: {self.fault} ({error})")
 
-        logger.info("Motor test complete")
+    def _hold_locked(self) -> float:
+        self._send_stop()
+        return self.PARKED_STEP
+
+    def _send_stop(self) -> bool:
+        try:
+            self._rc.drive_power(0, 0)
+            return True
+        except Exception:
+            return False
+
+    def _final_stop(self) -> None:
+        if not any(self._send_stop() for _ in range(5)):
+            logger.error("COULD NOT CONFIRM THE MOTORS STOPPED. If the wheels are turning, press the e-stop.")
+        with self._changed:
+            self._move = None
+            self._parked = True
+            self._changed.notify_all()
