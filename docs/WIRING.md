@@ -25,6 +25,25 @@ Seven ELEGOO HC-SR04s. GPIO number first, physical pin in brackets.
 - Read the labels on each sensor board. The pin order isn't the same as on the old car's sensors.
 - Leave SPI off in `raspi-config`. It uses GPIO 7 to 10.
 
+## Motors and encoders
+
+As built, and checked with the bench script on January 1, 2027. Both wheels roll the car forward and count up.
+
+| Wheel | Motor wires | Encoder signal wires |
+|---|---|---|
+| Left | Black on M1A, red on M1B. **Swapped from the plan** | EN1: white on the outer pin, yellow on the inner. **Swapped from the plan** |
+| Right | Red on M2A, black on M2B | EN2: yellow on the outer pin, white on the inner |
+
+The bench script saves these settings in the RoboClaw, and the car won't start without them:
+
+- It stops by itself after 1.0 s of silence.
+- The driving and braking limits are both 15A, the factory value. **The braking limit must never be 0.** At 0 the board
+  accepts a stop and keeps the power on.
+- The e-stop latches (S3 mode 0xC1). Only the power switch clears it.
+- It cuts out at 9.6V. The board reads about 0.3V low (12.1V when a meter said 12.39V), so that is really about 9.9V.
+
+The board misreads the motor current at low power, by as much as 22A. Nothing in the car's program uses it.
+
 ## Everything else
 
 | Part | Connection |

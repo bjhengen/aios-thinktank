@@ -23,9 +23,19 @@ The changes are written into the rules below.
    turning in place uses all seven. Something touching the front must still let the car back away.
 8. **RoboClaw port timeout** is 0.05 s, so a stop waits at most about 0.15 s behind a failed read.
 9. **"Go to" is off.** It replays recorded moves without looking.
-10. **`software/roboclaw/` doesn't change,** so the car runs the same driver that gets bench-tested.
-11. **No merge to `main`** until the RoboClaw bench tests pass. **Nothing touches the Pi** until Brian says the old car
-    has been filmed. `main` is tagged `old-car`.
+10. **`software/roboclaw/` holds exactly what ran on the bench,** so the car runs the same driver that was tested.
+11. **No merge to `main`** until the RoboClaw bench tests pass. **Nothing touches the Pi** until Brian says the new car
+    is ready for it. `main` is tagged `old-car`.
+
+Added after the bench tests on January 1, 2027:
+
+12. **Every stop is checked.** The board can accept a stop and keep the power on. If the power isn't 0 within 0.25 s,
+    the car locks and says to switch the power off. A new move waits until the last stop has worked.
+13. **One failed start is forgiven.** The board sometimes misreads the current and holds a motor still as it sets off.
+    The car stops, ends the move and takes a new picture, because the other wheel has swung it round. A second failed
+    start in a row locks it, and any good start resets the count. A wheel that stops later in a move still locks the car
+    at once.
+14. **Current readings are ignored,** including the board's current and braking warnings.
 
 ## Design
 
