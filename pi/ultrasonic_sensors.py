@@ -1,17 +1,23 @@
 """
-Ultrasonic sensor array for obstacle detection.
+The seven HC-SR04 distance sensors.
 
-Uses 5x HC-SR04 sensors via TXS0108E level shifter:
-- FC: Front Center
-- FL: Front Left (angled 45°)
-- FR: Front Right (angled 45°)
-- RL: Rear Left
-- RR: Rear Right
+One thread reads them one at a time, and everything else uses its latest
+readings. The sensors facing the way the car is moving are read most often.
+
+A sensor can say three things: a distance, "nothing in range", or nothing at
+all. Only the last means it isn't working, and a reading that isn't renewed
+stops counting after READING_MAX_AGE. Run the guided check before trusting
+that on real sensors:
+
+    python3 -m pi.ultrasonic_sensors --check
 """
 
+import argparse
+import random
+import threading
 import time
-from typing import Dict, Optional
-from dataclasses import dataclass
+from collections import Counter
+from typing import Callable, Dict, Iterable, NamedTuple, Optional
 
 try:
     import RPi.GPIO as GPIO
@@ -19,273 +25,273 @@ except ImportError:
     GPIO = None
 
 from pi.config import config
+from shared.drive_config import STOP_DISTANCE_CM
+from shared.obstacles import NAMES
+from shared.protocol import NOTHING_IN_RANGE_CM, SENSOR_KEYS
 from shared.utils import setup_logging
 
 
 logger = setup_logging(__name__)
 
 
-@dataclass
-class SensorReading:
-    """A single sensor reading."""
+class Pins(NamedTuple):
+    trig: int
+    echo: int
+    name: str
+
+
+class Ping(NamedTuple):
+    """One measurement. distance_cm is None unless the sensor answered."""
+    kind: str  # "distance", "nothing in range", "no answer" or "still busy"
+    distance_cm: Optional[float]
+
+
+class Reading(NamedTuple):
     distance_cm: float
-    valid: bool
-    timestamp: float
+    time: float
+
+
+SENSORS = {key: Pins(*config.ultrasonic_pins[key], NAMES[key]) for key in SENSOR_KEYS}
+
+CM_PER_SECOND = 34300 / 2    # sound goes there and back
+ANSWER_TIMEOUT = 0.010       # a working sensor raises its echo line in about half a millisecond
+ECHO_TIMEOUT = 0.025         # 4 m and back takes 23 ms
+PING_SPACING = 0.030         # long enough that one sensor's sound has died away before the next
+READING_MAX_AGE = 0.6        # seconds. At 0.25 m/s the car covers 15 cm in this time
 
 
 class UltrasonicSensors:
-    """
-    Manages 5 HC-SR04 ultrasonic sensors for obstacle detection.
+    """Reads the sensors in the background and keeps the latest distances."""
 
-    ECHO pins must go through a level shifter (5V → 3.3V).
-    TRIG pins can connect directly to Pi GPIO (3.3V triggers the sensor fine).
-    """
-
-    SENSORS = {
-        "FC": {"trig": config.ultrasonic_fc_trig, "echo": config.ultrasonic_fc_echo, "name": "Front Center"},
-        "FL": {"trig": config.ultrasonic_fl_trig, "echo": config.ultrasonic_fl_echo, "name": "Front Left"},
-        "FR": {"trig": config.ultrasonic_fr_trig, "echo": config.ultrasonic_fr_echo, "name": "Front Right"},
-        "RL": {"trig": config.ultrasonic_rl_trig, "echo": config.ultrasonic_rl_echo, "name": "Rear Left"},
-        "RR": {"trig": config.ultrasonic_rr_trig, "echo": config.ultrasonic_rr_echo, "name": "Rear Right"},
-    }
-
-    # Speed of sound at ~20°C in cm/μs
-    SPEED_OF_SOUND_CM_US = 0.0343
-
-    def __init__(self, simulate: bool = False):
+    def __init__(self, simulate: bool = False, watching: Callable[[], Iterable[str]] = lambda: (),
+                 gpio=None, now: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep):
         """
-        Initialize ultrasonic sensor array.
-
         Args:
-            simulate: If True, return fake readings (for testing without hardware)
+            simulate: make up readings instead of using the pins
+            watching: returns the keys of the sensors facing the current motion
+            gpio, now, sleep: replacements for tests
         """
-        self.simulate = simulate or (GPIO is None)
-        self.initialized = False
-        self.last_readings: Dict[str, SensorReading] = {}
+        self.simulate = simulate
+        self.watching = watching
+        self._gpio = gpio or GPIO
+        self._now, self._sleep = now, sleep
 
-        if self.simulate:
+        self._lock = threading.Lock()
+        self._latest: Dict[str, Reading] = {}
+        self._pinged = dict.fromkeys(SENSORS, 0.0)
+        self._watched_in_a_row = 0
+        self._thread: Optional[threading.Thread] = None
+        self._scanning = False
+
+        if simulate:
             logger.warning("Ultrasonic sensors in SIMULATION mode")
-        else:
-            logger.info("Initializing ultrasonic sensor array")
+
+    # ---- starting and finishing ----
 
     def setup(self) -> None:
-        """Set up GPIO pins for all sensors."""
+        """Set up the pins."""
         if self.simulate:
-            logger.info("Simulated ultrasonic setup complete")
-            self.initialized = True
             return
+        # The motors are real even if this library is missing, so never fall
+        # back to made-up readings.
+        if self._gpio is None:
+            raise RuntimeError("RPi.GPIO isn't available, so the distance sensors can't be read")
 
-        if GPIO is None:
-            raise RuntimeError("RPi.GPIO not available")
+        gpio = self._gpio
+        gpio.setmode(gpio.BCM)
+        gpio.setwarnings(False)
+        for pins in SENSORS.values():
+            gpio.setup(pins.trig, gpio.OUT)
+            gpio.output(pins.trig, gpio.LOW)
+            # Pulled down, so a broken echo wire reads as "no answer"
+            gpio.setup(pins.echo, gpio.IN, pull_up_down=gpio.PUD_DOWN)
+        self._sleep(0.1)
+        logger.info("Ultrasonic sensors ready")
 
-        try:
-            # GPIO mode should already be set by motor controller
-            # but set it just in case we're running standalone
-            GPIO.setmode(GPIO.BCM)
-            GPIO.setwarnings(False)
-
-            for key, sensor in self.SENSORS.items():
-                # TRIG is output
-                GPIO.setup(sensor["trig"], GPIO.OUT)
-                GPIO.output(sensor["trig"], GPIO.LOW)
-
-                # ECHO is input (through level shifter)
-                GPIO.setup(sensor["echo"], GPIO.IN)
-
-                logger.debug(f"Configured {sensor['name']}: TRIG={sensor['trig']}, ECHO={sensor['echo']}")
-
-            # Let sensors settle
-            time.sleep(0.1)
-
-            self.initialized = True
-            logger.info("Ultrasonic sensors initialized")
-
-        except Exception as e:
-            logger.error(f"Failed to setup ultrasonic sensors: {e}")
-            raise
+    def start(self) -> None:
+        """Start reading in the background."""
+        self._scanning = True
+        self._thread = threading.Thread(target=self._scan, name="sensors", daemon=True)
+        self._thread.start()
 
     def cleanup(self) -> None:
-        """Clean up GPIO resources."""
+        """Stop reading and release the pins. Nothing else on the car uses GPIO."""
+        self._scanning = False
+        if self._thread:
+            self._thread.join(timeout=2)
+            self._thread = None
+        if self._gpio is not None and not self.simulate:
+            self._gpio.cleanup()
+
+    # ---- the latest readings, from any thread ----
+
+    def distances(self, now: float = None) -> Dict[str, float]:
+        """Distance in cm for every sensor that is answering. One that isn't is left out."""
+        now = self._now() if now is None else now
+        with self._lock:
+            return {key: reading.distance_cm for key, reading in self._latest.items()
+                    if now - reading.time <= READING_MAX_AGE}
+
+    def header_values(self, now: float = None) -> Dict[str, int]:
+        """Distances in mm for the picture header, with 0 for a sensor that isn't answering."""
+        known = self.distances(now)
+        return {key: max(1, round(known[key] * 10)) if key in known else 0 for key in SENSORS}
+
+    # ---- reading ----
+
+    def ping(self, key: str) -> Ping:
+        """Measure with one sensor. Takes up to about 26 ms."""
         if self.simulate:
-            return
+            return Ping("distance", 50.0 + random.uniform(-20, 100))
 
-        # Note: Don't call GPIO.cleanup() here as motors may still be using GPIO
-        # Just ensure TRIG pins are LOW
-        for sensor in self.SENSORS.values():
-            try:
-                GPIO.output(sensor["trig"], GPIO.LOW)
-            except Exception:
-                pass
+        gpio, now = self._gpio, self._now
+        trig, echo, _ = SENSORS[key]
 
-        self.initialized = False
-        logger.info("Ultrasonic sensors cleaned up")
+        if gpio.input(echo):
+            return Ping("still busy", None)  # listening for the last ping's echo
+        gpio.output(trig, gpio.HIGH)
+        self._sleep(0.00001)
+        gpio.output(trig, gpio.LOW)
 
-    def read_sensor(self, key: str) -> SensorReading:
-        """
-        Read distance from a single sensor.
+        asked = now()
+        while not gpio.input(echo):
+            if now() - asked > ANSWER_TIMEOUT:
+                return Ping("no answer", None)
+        start = now()
+        while gpio.input(echo):
+            if now() - start > ECHO_TIMEOUT:
+                return Ping("nothing in range", NOTHING_IN_RANGE_CM)
+        return Ping("distance", min((now() - start) * CM_PER_SECOND, NOTHING_IN_RANGE_CM))
 
-        Args:
-            key: Sensor key (FC, FL, FR, RL, RR)
-
-        Returns:
-            SensorReading with distance in cm
-        """
-        timestamp = time.time()
-
-        if self.simulate:
-            # Return simulated reading (random-ish based on sensor)
-            import random
-            fake_distance = 50.0 + random.uniform(-20, 100)
-            return SensorReading(
-                distance_cm=max(config.ultrasonic_min_distance,
-                               min(fake_distance, config.ultrasonic_max_distance)),
-                valid=True,
-                timestamp=timestamp
-            )
-
-        if not self.initialized:
-            return SensorReading(distance_cm=0, valid=False, timestamp=timestamp)
-
-        sensor = self.SENSORS.get(key)
-        if not sensor:
-            logger.error(f"Unknown sensor: {key}")
-            return SensorReading(distance_cm=0, valid=False, timestamp=timestamp)
-
-        trig_pin = sensor["trig"]
-        echo_pin = sensor["echo"]
-
-        try:
-            # Send 10μs trigger pulse
-            GPIO.output(trig_pin, GPIO.HIGH)
-            time.sleep(0.00001)  # 10μs
-            GPIO.output(trig_pin, GPIO.LOW)
-
-            # Wait for echo to start (with timeout)
-            pulse_start = time.time()
-            timeout_start = pulse_start
-
-            while GPIO.input(echo_pin) == GPIO.LOW:
-                pulse_start = time.time()
-                if pulse_start - timeout_start > config.ultrasonic_timeout:
-                    return SensorReading(distance_cm=0, valid=False, timestamp=timestamp)
-
-            # Wait for echo to end (with timeout)
-            pulse_end = pulse_start
-            while GPIO.input(echo_pin) == GPIO.HIGH:
-                pulse_end = time.time()
-                if pulse_end - pulse_start > config.ultrasonic_timeout:
-                    return SensorReading(distance_cm=0, valid=False, timestamp=timestamp)
-
-            # Calculate distance
-            pulse_duration = pulse_end - pulse_start
-            distance_cm = (pulse_duration * 1_000_000 * self.SPEED_OF_SOUND_CM_US) / 2
-
-            # Validate range
-            if distance_cm < config.ultrasonic_min_distance:
-                return SensorReading(distance_cm=distance_cm, valid=False, timestamp=timestamp)
-            if distance_cm > config.ultrasonic_max_distance:
-                return SensorReading(distance_cm=config.ultrasonic_max_distance, valid=False, timestamp=timestamp)
-
-            return SensorReading(distance_cm=distance_cm, valid=True, timestamp=timestamp)
-
-        except Exception as e:
-            logger.error(f"Error reading sensor {key}: {e}")
-            return SensorReading(distance_cm=0, valid=False, timestamp=timestamp)
-
-    def read_all(self) -> Dict[str, SensorReading]:
-        """
-        Read all sensors sequentially.
-
-        Returns:
-            Dict mapping sensor key to SensorReading
-        """
-        readings = {}
-        for key in self.SENSORS:
-            readings[key] = self.read_sensor(key)
-            # Small delay between readings to avoid interference
-            time.sleep(0.01)
-
-        self.last_readings = readings
-        return readings
-
-    def read_front(self) -> Dict[str, SensorReading]:
-        """Read only front-facing sensors (FC, FL, FR)."""
-        readings = {}
-        for key in ["FC", "FL", "FR"]:
-            readings[key] = self.read_sensor(key)
-            time.sleep(0.01)
-        return readings
-
-    def read_rear(self) -> Dict[str, SensorReading]:
-        """Read only rear-facing sensors (RL, RR)."""
-        readings = {}
-        for key in ["RL", "RR"]:
-            readings[key] = self.read_sensor(key)
-            time.sleep(0.01)
-        return readings
-
-    def get_min_front_distance(self) -> float:
-        """Get minimum distance from front sensors."""
-        readings = self.read_front()
-        valid_distances = [r.distance_cm for r in readings.values() if r.valid]
-        if valid_distances:
-            return min(valid_distances)
-        return config.ultrasonic_max_distance
-
-    def get_min_rear_distance(self) -> float:
-        """Get minimum distance from rear sensors."""
-        readings = self.read_rear()
-        valid_distances = [r.distance_cm for r in readings.values() if r.valid]
-        if valid_distances:
-            return min(valid_distances)
-        return config.ultrasonic_max_distance
-
-    def check_collision_risk(self, direction: str = "forward") -> bool:
-        """
-        Check if there's a collision risk in the given direction.
-
-        Args:
-            direction: "forward" or "backward"
-
-        Returns:
-            True if obstacle is closer than collision_stop_distance
-        """
-        if direction == "forward":
-            min_dist = self.get_min_front_distance()
+    def _next_sensor(self) -> str:
+        """The sensors facing the motion take turns, with one of the others after each round."""
+        watched = [key for key in self.watching() if key in SENSORS]
+        others = [key for key in SENSORS if key not in watched]
+        if others and self._watched_in_a_row >= len(watched):
+            self._watched_in_a_row = 0
+            group = others
         else:
-            min_dist = self.get_min_rear_distance()
+            self._watched_in_a_row += 1
+            group = watched
+        return min(group, key=self._pinged.get)
 
-        return min_dist < config.collision_stop_distance
+    def scan_one(self) -> None:
+        """Read the next sensor, then wait until it's quiet enough for another."""
+        began = self._now()
+        key = self._next_sensor()
+        self._pinged[key] = began
+        ping = self.ping(key)
+        if ping.distance_cm is not None:
+            with self._lock:
+                self._latest[key] = Reading(ping.distance_cm, self._now())
+        self._sleep(max(0, began + PING_SPACING - self._now()))
 
-    def get_readings_summary(self) -> str:
-        """Get a formatted summary of all sensor readings."""
-        readings = self.read_all()
-        lines = []
-        for key, reading in readings.items():
-            name = self.SENSORS[key]["name"]
-            if reading.valid:
-                lines.append(f"{name}: {reading.distance_cm:.1f} cm")
-            else:
-                lines.append(f"{name}: --")
-        return " | ".join(lines)
+    def _scan(self) -> None:
+        while self._scanning:
+            try:
+                self.scan_one()
+            except Exception as e:
+                # The readings go stale, and the car won't move on stale readings.
+                logger.error(f"Error reading the distance sensors: {e!r}")
+                self._sleep(0.1)
 
 
-def test_sensors():
-    """Test all ultrasonic sensors."""
-    print("Ultrasonic Sensor Test")
-    print("=" * 50)
+def describe(ping: Ping) -> str:
+    return f"{ping.distance_cm:.1f} cm" if ping.kind == "distance" else ping.kind
 
+
+def check_sensors(sensors: UltrasonicSensors, ask: Callable[[str], str] = input,
+                  say: Callable[[str], None] = print) -> bool:
+    """
+    Guided check of what the car assumes about its sensors: a working one always
+    answers, something touching it reads as close, and an unplugged one is silent.
+    """
+    pings = 50
+    problems = []
+
+    def measure(key):
+        results = []
+        for _ in range(pings):
+            sensors._sleep(2 * PING_SPACING)
+            ping = sensors.ping(key)
+            if ping.kind == "still busy":
+                sensors._sleep(0.25)
+                ping = sensors.ping(key)
+            results.append(ping)
+        counts = Counter(p.kind for p in results)
+        near = [p.distance_cm for p in results if p.kind == "distance"]
+        span = f", {min(near):.1f} to {max(near):.1f} cm" if near else ""
+        say("    " + ", ".join(f"{kind}: {n}" for kind, n in counts.items()) + span)
+        return results
+
+    def problem(text):
+        say(f"    PROBLEM: {text}")
+        problems.append(text)
+
+    def unanswered(key, results):
+        missed = sum(p.distance_cm is None for p in results)
+        if missed > 1:  # the car shrugs off a single miss
+            problem(f"the {SENSORS[key].name} sensor didn't answer {missed} of {pings} times")
+
+    for key, pins in SENSORS.items():
+        ask(f"Keep the space in front of the {pins.name} sensor clear, then press Enter. ")
+        results = measure(key)
+        unanswered(key, results)
+        nearest = min((p.distance_cm for p in results if p.distance_cm is not None), default=None)
+        if nearest is not None and nearest < STOP_DISTANCE_CM:
+            problem(f"the {pins.name} sensor sees something {nearest:.0f} cm away. Is it seeing the car or the floor?")
+
+        ask(f"Cover the {pins.name} sensor with your hand, touching it, then press Enter. ")
+        results = measure(key)
+        unanswered(key, results)
+        far = sum((p.distance_cm or 0) >= STOP_DISTANCE_CM for p in results)
+        if far > pings * 0.05:
+            problem(f"the {pins.name} sensor missed your hand {far} of {pings} times")
+
+    key, pins = next(iter(SENSORS.items()))
+    ask(f"Unplug the echo wire of the {pins.name} sensor, then press Enter. ")
+    if any(p.kind != "no answer" for p in measure(key)):
+        problem(f"the {pins.name} sensor still seems to answer when unplugged")
+    ask(f"Plug the {pins.name} sensor back in, then press Enter. ")
+    unanswered(key, measure(key))
+
+    if problems:
+        say("Don't drive yet. Send these lines to Claude Code:")
+        for text in problems:
+            say(f"  - {text}")
+    else:
+        say("All seven sensors behave the way the car expects.")
+    return not problems
+
+
+def show_readings(sensors: UltrasonicSensors, rounds: int = 10) -> None:
+    """Print every sensor's reading a few times."""
+    for i in range(rounds):
+        print(f"Reading {i + 1} of {rounds}")
+        for key, pins in SENSORS.items():
+            print(f"  {pins.name:13s} {describe(sensors.ping(key))}")
+            time.sleep(2 * PING_SPACING)
+        time.sleep(0.5)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Test the distance sensors")
+    parser.add_argument("--check", action="store_true",
+                        help="guided check of every sensor; do this before the first drive")
+    args = parser.parse_args()
     sensors = UltrasonicSensors()
     sensors.setup()
-
     try:
-        for i in range(10):
-            print(f"\nReading {i+1}:")
-            print(sensors.get_readings_summary())
-            time.sleep(0.5)
+        if args.check:
+            check_sensors(sensors)
+        else:
+            show_readings(sensors)
+    except KeyboardInterrupt:
+        pass
     finally:
         sensors.cleanup()
 
 
 if __name__ == "__main__":
-    test_sensors()
+    main()
