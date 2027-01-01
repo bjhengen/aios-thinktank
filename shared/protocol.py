@@ -18,23 +18,31 @@ class Direction(IntEnum):
     STOP = 2
 
 
+COMMAND_MAGIC = b'C\x02'  # 'C' + version 2
+COMMAND_FORMAT = '>2sBBBBHH'
+COMMAND_SIZE = struct.calcsize(COMMAND_FORMAT)
+
+
 @dataclass
 class MotorCommand:
     """
-    Motor command for mecanum wheel control.
+    Motor command for the left and right wheels.
 
     Attributes:
         left_speed: Left side speed (0-255)
         right_speed: Right side speed (0-255)
         left_dir: Left side direction (Direction enum)
         right_dir: Right side direction (Direction enum)
-        duration_ms: Duration in milliseconds (0 = run until next command)
+        duration_ms: Duration in milliseconds (0 = run until next command).
+            The Pi ends every move at MAX_MOVE_MS either way.
+        frame_id: The picture this command answers (0 = not an answer to a picture)
     """
     left_speed: int
     right_speed: int
     left_dir: Direction
     right_dir: Direction
     duration_ms: int = 0  # 0 means run until next command
+    frame_id: int = 0
 
     def validate(self) -> None:
         """Validate command values are in acceptable ranges."""
@@ -48,42 +56,58 @@ class MotorCommand:
             raise ValueError(f"Invalid right_dir: {self.right_dir}")
         if not (0 <= self.duration_ms <= 65535):
             raise ValueError(f"Invalid duration_ms: {self.duration_ms}")
+        if not (0 <= self.frame_id <= 65535):
+            raise ValueError(f"Invalid frame_id: {self.frame_id}")
+
+    @property
+    def is_stop(self) -> bool:
+        """True if neither wheel is asked to turn."""
+        return all(speed == 0 or direction == Direction.STOP
+                   for speed, direction in ((self.left_speed, self.left_dir),
+                                            (self.right_speed, self.right_dir)))
 
     def to_bytes(self) -> bytes:
         """
-        Convert command to 6-byte binary format.
+        Convert command to 10-byte binary format.
 
-        Format: [left_speed, right_speed, left_dir, right_dir, duration_ms (2 bytes)]
+        Format: [2-byte magic, left_speed, right_speed, left_dir, right_dir,
+                 duration_ms (2 bytes), frame_id (2 bytes)]
         """
         self.validate()
-        return struct.pack('>BBBBH',
+        return struct.pack(COMMAND_FORMAT,
+                          COMMAND_MAGIC,
                           self.left_speed,
                           self.right_speed,
                           self.left_dir.value,
                           self.right_dir.value,
-                          self.duration_ms)
+                          self.duration_ms,
+                          self.frame_id)
 
     @classmethod
     def from_bytes(cls, data: bytes) -> 'MotorCommand':
         """
-        Parse command from 6-byte binary format.
+        Parse command from 10-byte binary format.
 
         Args:
-            data: 6 bytes containing motor command
+            data: 10 bytes containing motor command
 
         Returns:
             MotorCommand instance
         """
-        if len(data) != 6:
-            raise ValueError(f"Expected 6 bytes, got {len(data)}")
+        if len(data) != COMMAND_SIZE:
+            raise ValueError(f"Expected {COMMAND_SIZE} bytes, got {len(data)}")
 
-        left_speed, right_speed, left_dir, right_dir, duration_ms = struct.unpack('>BBBBH', data)
+        magic, left_speed, right_speed, left_dir, right_dir, duration_ms, frame_id = \
+            struct.unpack(COMMAND_FORMAT, data)
+        if magic != COMMAND_MAGIC:
+            raise ValueError(f"Not a command from this version of the server: {magic!r}")
         return cls(
             left_speed=left_speed,
             right_speed=right_speed,
             left_dir=Direction(left_dir),
             right_dir=Direction(right_dir),
-            duration_ms=duration_ms
+            duration_ms=duration_ms,
+            frame_id=frame_id
         )
 
     @classmethod
@@ -113,41 +137,45 @@ class MotorCommand:
 
 
 # Sensor data constants
-SENSOR_MAGIC = b'\x53\x01'  # 'S' + version 1
-SENSOR_HEADER_SIZE = 20  # 2 magic + 5*2 distances + 8 reserved
-SENSOR_KEYS = ['fc', 'fl', 'fr', 'rl', 'rr']
+SENSOR_MAGIC = b'\x53\x02'  # 'S' + version 2
+SENSOR_FORMAT = '>2s7HH2x'
+SENSOR_HEADER_SIZE = struct.calcsize(SENSOR_FORMAT)  # 20
+SENSOR_KEYS = ['fc', 'fl', 'fr', 'rl', 'rr', 'sl', 'sr']
+NOTHING_IN_RANGE_CM = 400  # what a working sensor reports when it sees nothing
 
 
 @dataclass
 class SensorData:
     """
-    Ultrasonic sensor distances for 5 positions.
+    Ultrasonic sensor distances for 7 positions, and the number of the picture sent with them.
 
-    Distances are stored in millimeters as uint16 (0 = invalid/no reading).
-    Binary format (20 bytes): [2-byte magic 0x5301][5 x uint16 distances][8 bytes reserved]
+    Distances are stored in millimeters as uint16. 0 means the sensor isn't
+    answering, and 4000 means it sees nothing in range.
+    Binary format (20 bytes): [2-byte magic][7 x uint16 distances][uint16 frame_id][2 bytes reserved]
     """
-    fc: int = 0  # Front Center (mm, 0=invalid)
+    fc: int = 0  # Front Center
     fl: int = 0  # Front Left
     fr: int = 0  # Front Right
     rl: int = 0  # Rear Left
     rr: int = 0  # Rear Right
+    sl: int = 0  # Left Side
+    sr: int = 0  # Right Side
+    frame_id: int = 0
 
     def to_bytes(self) -> bytes:
         """Serialize to 20-byte binary format."""
-        return struct.pack('>2s5H8x',
-                           SENSOR_MAGIC,
-                           self.fc, self.fl, self.fr, self.rl, self.rr)
+        return struct.pack(SENSOR_FORMAT, SENSOR_MAGIC,
+                           *(getattr(self, key) for key in SENSOR_KEYS), self.frame_id)
 
     @classmethod
     def from_bytes(cls, data: bytes) -> 'SensorData':
         """Deserialize from 20-byte binary format."""
         if len(data) < SENSOR_HEADER_SIZE:
             raise ValueError(f"Expected {SENSOR_HEADER_SIZE} bytes, got {len(data)}")
-        magic = data[:2]
+        magic, *distances, frame_id = struct.unpack(SENSOR_FORMAT, data[:SENSOR_HEADER_SIZE])
         if magic != SENSOR_MAGIC:
-            raise ValueError(f"Invalid sensor magic: {magic!r}")
-        fc, fl, fr, rl, rr = struct.unpack('>5H', data[2:12])
-        return cls(fc=fc, fl=fl, fr=fr, rl=rl, rr=rr)
+            raise ValueError(f"Not a picture from this version of the car program: {magic!r}")
+        return cls(*distances, frame_id=frame_id)
 
     @classmethod
     def empty(cls) -> 'SensorData':
@@ -220,20 +248,19 @@ class FrameProtocol:
         """
         Decode frame payload into sensor data and JPEG bytes.
 
-        Checks for sensor magic bytes; falls back to plain JPEG if absent.
+        A plain JPEG with no sensor header is accepted. A header from another
+        version of the car program raises ValueError.
         """
-        if len(data) >= SENSOR_HEADER_SIZE and data[:2] == SENSOR_MAGIC:
+        if data[:1] == SENSOR_MAGIC[:1]:
             sensor_data = SensorData.from_bytes(data[:SENSOR_HEADER_SIZE])
             jpeg_data = data[SENSOR_HEADER_SIZE:]
             return sensor_data, jpeg_data
-        # Backward compatible: plain JPEG with no sensor header
         return SensorData.empty(), data
 
 
 # Protocol constants
 FRAME_HEADER_SIZE = 4
 MAX_FRAME_SIZE = 10 * 1024 * 1024  # 10MB max frame size
-COMMAND_SIZE = 6  # 4 bytes motor control + 2 bytes duration
 DEFAULT_PORT = 5555
 KEEPALIVE_INTERVAL = 5  # seconds
 CONNECTION_TIMEOUT = 30  # seconds

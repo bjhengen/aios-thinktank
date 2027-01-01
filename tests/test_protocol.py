@@ -9,9 +9,11 @@ import os
 # Add parent directory to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
+import pytest
+
 from shared.protocol import (
     MotorCommand, Direction, FrameProtocol, SensorData,
-    SENSOR_HEADER_SIZE, SENSOR_MAGIC
+    COMMAND_SIZE, SENSOR_HEADER_SIZE, SENSOR_MAGIC
 )
 
 
@@ -22,7 +24,7 @@ def test_motor_command():
     # Test basic command (with default duration=0)
     cmd = MotorCommand(200, 200, Direction.FORWARD, Direction.FORWARD)
     data = cmd.to_bytes()
-    assert len(data) == 6, f"Expected 6 bytes, got {len(data)}"
+    assert len(data) == COMMAND_SIZE, f"Expected {COMMAND_SIZE} bytes, got {len(data)}"
 
     cmd2 = MotorCommand.from_bytes(data)
     assert cmd.left_speed == cmd2.left_speed
@@ -186,6 +188,46 @@ def test_frame_with_sensors():
     print("  ✓ Backward compatibility (plain JPEG) works")
 
     print("Frame+sensors tests passed!\n")
+
+
+def test_command_carries_the_picture_it_answers():
+    cmd = MotorCommand.forward(200, 1000)
+    assert cmd.frame_id == 0  # not an answer to a picture
+    cmd.frame_id = 40_000
+    assert MotorCommand.from_bytes(cmd.to_bytes()) == cmd
+
+
+def test_command_bytes_from_the_old_program_are_rejected():
+    old_format = bytes([200, 200, 1, 1, 0x07, 0xD0])
+    with pytest.raises(ValueError):
+        MotorCommand.from_bytes(old_format)
+    with pytest.raises(ValueError):
+        MotorCommand.from_bytes((old_format * 2)[:COMMAND_SIZE])
+
+
+@pytest.mark.parametrize("cmd,stops", [
+    (MotorCommand.stop(), True),
+    (MotorCommand(200, 200, Direction.STOP, Direction.STOP), True),
+    (MotorCommand(0, 0, Direction.FORWARD, Direction.FORWARD), True),
+    (MotorCommand(0, 200, Direction.STOP, Direction.FORWARD), False),
+    (MotorCommand.rotate_left(200), False),
+])
+def test_is_stop(cmd, stops):
+    assert cmd.is_stop == stops
+
+
+def test_sensor_header_carries_seven_distances_and_the_picture_number_in_20_bytes():
+    sd = SensorData(fc=110, fl=120, fr=130, rl=140, rr=150, sl=160, sr=170, frame_id=65_535)
+    data = sd.to_bytes()
+    assert len(data) == SENSOR_HEADER_SIZE == 20
+    assert SensorData.from_bytes(data) == sd
+    assert sd.to_dict() == dict(fc=11.0, fl=12.0, fr=13.0, rl=14.0, rr=15.0, sl=16.0, sr=17.0)
+
+
+def test_picture_header_from_the_old_program_is_rejected():
+    old_header = b'\x53\x01' + bytes(18)
+    with pytest.raises(ValueError):
+        FrameProtocol.decode_frame_payload(old_header + b'\xff\xd8')
 
 
 if __name__ == "__main__":
