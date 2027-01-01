@@ -26,8 +26,8 @@ SCOPE NOTES:
   * Boredom-commit frames are excluded (exploration heuristic, off by default,
     unrelated to the fix; live it preempted the reflexes so counters didn't
     advance on those frames either — skipping matches that).
-  * Carpet boost reads state.last_observation; we set it to THIS frame's
-    observation so the label reflects the surface actually in view.
+  * This uses the CURRENT car's rules. For frames logged by the old four-wheel
+    car, run the version tagged old-car, which has its speeds and turn times.
   * A pair is emitted only when regenerated chosen != raw (a real correction).
 
 OUTPUT: training_data/dpo_pairs.jsonl — one JSON object per line:
@@ -119,7 +119,7 @@ def main():
 
                 sensors = _Sensors(r.get("sensors") or {})
                 obs = (r.get("parsed") or {}).get("observation", "") or ""
-                cg.state.last_observation = obs  # carpet detection in sanitize
+                cg.state.last_observation = obs
                 parsed = ParsedResponse(command=to_cmd(r["command_before_overrides"]),
                                         observation=obs)
                 applied = []
@@ -145,7 +145,7 @@ def main():
                     if parsed.command is not b:
                         applied.append("stuck_escape")
 
-                # 4. sanitize (speed/duration caps, carpet boost, min-move floor)
+                # 4. sanitize (speed/duration caps)
                 before_san = parsed.command
                 parsed.command = cg._sanitize_command(parsed.command)
                 if not same(parsed.command, before_san):

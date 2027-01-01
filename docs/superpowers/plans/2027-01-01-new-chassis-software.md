@@ -51,16 +51,16 @@ can misread the other.
 
 Each task is tests first, then code, then a commit.
 
-- [ ] **1. Shared numbers, direction rules and messages.** `tests/test_drive_config.py`, `tests/test_obstacles.py`,
+- [x] **1. Shared numbers, direction rules and messages.** `tests/test_drive_config.py`, `tests/test_obstacles.py`,
   `tests/test_protocol.py`
-- [ ] **2. Motor controller.** `tests/test_wheel_watch.py`, `tests/test_motor_controller.py`. Covers the hand-off's
+- [x] **2. Motor controller.** `tests/test_wheel_watch.py`, `tests/test_motor_controller.py`. Covers the hand-off's
   motor tests, rules 1 to 4, and rule 8
-- [ ] **3. Sensors and pins.** `tests/test_ultrasonic_sensors.py`. Includes a guided check,
+- [x] **3. Sensors and pins.** `tests/test_ultrasonic_sensors.py`. Includes a guided check,
   `python3 -m pi.ultrasonic_sensors --check`, that tests two assumptions on the real HC-SR04s: a working sensor
   always answers, and something touching it reads as close
-- [ ] **4. Main loop and network client.** `tests/test_network_client.py`, `tests/test_car_hardware.py`. Covers rules 5
+- [x] **4. Main loop and network client.** `tests/test_network_client.py`, `tests/test_car_hardware.py`. Covers rules 5
   to 7, Ctrl-C and SIGTERM
-- [ ] **5. Server.** `tests/test_server_control.py`, `tests/test_command_generator.py`, and a run of the real server
+- [x] **5. Server.** `tests/test_server_control.py`, `tests/test_command_generator.py`, and a run of the real server
   loop against the simulated car
-- [ ] **6. Docs.** Wiring guide, first-drive checklist, and warnings on the old wiring and the Rust version
+- [x] **6. Docs.** Wiring guide, first-drive checklist, and warnings on the old wiring and the Rust version
 - [ ] **7. Fresh review** of the whole branch, then fixes

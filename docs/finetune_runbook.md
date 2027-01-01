@@ -12,7 +12,7 @@ the visual distribution, so a model trained on today's low-camera frames is thro
 
 | Asset | Path | Notes |
 |---|---|---|
-| Dataset builder | `scripts/build_dpo_dataset.py` (committed) | → `training_data/dpo_pairs.jsonl`, **3,285 pairs**. `chosen` re-derived through the FIXED reflex chain so the old escape-direction bug isn't trained in. Re-run after new drives. |
+| Dataset builder | `scripts/build_dpo_dataset.py` (committed) | → `training_data/dpo_pairs.jsonl`, **3,285 pairs**. `chosen` re-derived through the FIXED reflex chain so the old escape-direction bug isn't trained in. Re-run after new drives. For drives logged by the old four-wheel car, run it from the `old-car` tag: the current version labels with the two-wheel car's speeds and turn times. |
 | Train/test split | `training_data/dpo_{train,test}.jsonl` | Split by **whole session** (no frame leakage): 3,020 train / 265 test (137 reflex). |
 | Eval harness | `scratchpad/eval_dpo.py` | base vs tuned on held-out frames. Metrics: chosen-action-match, prefers-correct-on-contested, unparsed rate. |
 | TRL train attempt | `scratchpad/train_dpo.py` | Runs up to the model forward; **blocked** by TRL↔Qwen-VL (see gotchas). Kept for reference. |

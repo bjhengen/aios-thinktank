@@ -1,0 +1,53 @@
+# First-drive checklist
+
+Do these in order. Each one has to pass before the next.
+
+## Before the new wiring gets power
+
+1. Brian says the old car has been filmed.
+2. Claude Code takes the old program off the Pi, including anything that starts it at boot, and checks SPI is off.
+
+## On the bench
+
+3. Every RoboClaw bench test passes: `check, setup, hand, spin, estop, silence, top, speed`. See
+   [`software/roboclaw/README.md`](../software/roboclaw/README.md).
+4. The `new-chassis` branch is merged to `main` and copied to the Pi. The car needs the `software/` folder too, since
+   it drives with the bench-tested files in there. Then `pip3 install -r requirements-pi.txt`.
+
+## On the car, wheels off the floor
+
+5. `python3 -m pi.ultrasonic_sensors --check` passes. It tests two things the car relies on and that nobody has tried
+   on the real sensors yet: a working sensor always answers, and something touching it reads as close. **If it fails,
+   don't drive.** Send the output to Claude Code.
+6. `python3 -m pi.car_hardware --test-motors` turns both wheels forward, backward, left and right.
+7. Start the server with `python -m server.server_control --manual` and the car with `python3 -m pi.car_hardware`.
+   Type `forward 200`. Then, each on a new try:
+   - hold a hand in front of the front center sensor: the wheels stop
+   - press the e-stop: the wheels stop and the car says it is locked
+   - turn off the e-stop with the power switch and type `forward 200` again: nothing moves until the program on the Pi
+     is stopped and started
+
+## On the floor
+
+8. Manual mode on tile, with the e-stop in reach. Try `left 220 710`, which should be about 90°. Note what it
+   really turns.
+9. AI mode on tile. Then carpet.
+
+## What the car says
+
+| Message | Meaning |
+|---|---|
+| `Blocked: front center sees something at 14.2 cm` | It won't go that way. It can still go another way |
+| `Blocked: the left side sensor isn't answering` | Same, because it can't see that way. Fix the sensor |
+| `CAR LOCKED: the e-stop was pressed` | Turn the power switch off and on, then restart the program |
+| `CAR LOCKED: lost contact with the RoboClaw` | The switch is off or the USB cable came out. Fix it, then restart the program |
+| `CAR LOCKED: the left wheel isn't turning` | It is stuck, or an encoder wire is loose. Check before restarting |
+| `CAR LOCKED: ... much too fast` or `... wrong way` | Most likely encoder wiring. Run the bench script's `hand` and `spin` steps |
+
+## Limits built in
+
+- 0.25 m/s at most, and 2 seconds per move at most, so about 50 cm.
+- The car pauses between moves while the server looks at the new picture.
+- It stops 20 cm from anything in its direction of travel. Turning in place needs 12 cm all round. That was worked out
+  from the bare plate, so measure again once the sensors and the LEGO body are on, and change
+  `TURN_STOP_DISTANCE_CM` in `shared/drive_config.py` if the corners reach further than about 16 cm from the middle.

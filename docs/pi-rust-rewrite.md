@@ -1,5 +1,8 @@
 # Pi-side Rewrite in Rust — Design Sketch
 
+> **Out of date since January 2027. Don't run `pi-rs/` on the two-wheel car.** It still has the old motor pins, and it
+> would drive pins that are now sensor inputs. The messages to and from the server have changed too.
+
 Draft design document. The goal is to replace the Python car-side code (~1,200 lines across `pi/`) with a single Rust binary. This is the first concrete step toward the AIOS thesis: removing abstractions on the Pi that exist only to serve a human operator.
 
 ---

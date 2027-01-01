@@ -7,6 +7,9 @@
 # GPIO support (usually pre-installed on Raspberry Pi OS)
 # RPi.GPIO  # Installed via apt: sudo apt-get install python3-rpi.gpio
 
+# RoboClaw motor controller, over USB
+pyserial>=3.5
+
 # Image processing
 Pillow>=10.0.0
 

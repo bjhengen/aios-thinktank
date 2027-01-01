@@ -18,12 +18,12 @@ An experimental project testing whether AI can directly control hardware with mi
 │   • Minimal Python runtime          │
 │   • Camera streaming                │
 │   • Command execution               │
-│   • Direct GPIO control             │
+│   • RoboClaw over USB               │
 └──────────────┬──────────────────────┘
                │
        ┌───────┴───────┐
        │               │
-   Camera          4x Motors
+   Camera        2 motors, 7 distance sensors
 ```
 
 ## Quick Start
@@ -67,8 +67,11 @@ An experimental project testing whether AI can directly control hardware with mi
 
 4. **Test hardware:**
    ```bash
-   # Test motors (careful - motors will move!)
+   # Test motors (wheels off the floor!)
    python3 -m pi.car_hardware --test-motors
+
+   # Guided check of the distance sensors
+   python3 -m pi.ultrasonic_sensors --check
 
    # Test camera
    python3 -m pi.car_hardware --test-camera
@@ -87,8 +90,8 @@ Simulate a car client on your development machine:
 # In terminal 1: Start server in manual mode
 python -m server.server_control --manual
 
-# In terminal 2: Run simulated car
-python tests/simulate_car.py --host localhost --fps 10
+# In terminal 2: Run the car program with simulated motors, sensors and camera
+python -m pi.car_hardware --simulate --server localhost
 ```
 
 ## Project Structure
@@ -105,17 +108,20 @@ robotcar/
 ├── pi/                  # Raspberry Pi (hardware proxy)
 │   ├── car_hardware.py         # Main Pi entry point
 │   ├── camera_streamer.py      # Camera capture
-│   ├── motor_controller.py     # GPIO motor control
+│   ├── motor_controller.py     # Motor control through the RoboClaw
+│   ├── ultrasonic_sensors.py   # Seven distance sensors
 │   ├── network_client.py       # TCP client
 │   └── config.py               # Pi configuration
 │
 ├── shared/              # Shared code
 │   ├── protocol.py             # Communication protocol
+│   ├── drive_config.py         # Speed limit, stop distances, wheel sizes
+│   ├── obstacles.py            # Which sensors matter for which motion
 │   └── utils.py                # Utilities
 │
-└── tests/               # Testing tools
-    ├── test_protocol.py        # Protocol unit tests
-    └── simulate_car.py         # Simulated car client
+├── software/roboclaw/   # RoboClaw driver, bench tests and simulator
+│
+└── tests/               # Run with: python -m pytest
 ```
 
 ## Hardware
@@ -125,16 +131,16 @@ robotcar/
 - **Server:** Linux PC with NVIDIA RTX 5090, Ryzen 9 7900
 - **Controller:** Raspberry Pi 4 Model B (2GB RAM)
 - **Camera:** Raspberry Pi Camera Module 3 Wide (12MP, 120° FOV)
-- **Motors:** 4x DC motors with mecanum wheels
-- **Motor Drivers:** 2x L298N H-Bridge drivers
-- **Power:** USB-C power bank (Pi), 6xAA batteries (motors)
+- **Motors:** 2x CQRobot 50:1 gearmotors with encoders, 90 mm wheels, a ball caster at each end
+- **Motor Controller:** Pololu RoboClaw 2x7A over USB
+- **Distance Sensors:** 7x HC-SR04
+- **Power:** USB-C power bank (Pi), 3S 18650 pack (motors)
+
+The first version of the car had four mecanum wheels and L298N drivers. Its code is tagged `old-car`.
 
 ### GPIO Pin Mapping
 
-See [pi/config.py](pi/config.py) for the complete pin mapping. Default configuration:
-
-- **Motor Driver 1:** GPIO 17, 27, 22, 23 (direction), GPIO 12, 13 (PWM)
-- **Motor Driver 2:** GPIO 5, 6, 16, 26 (direction), GPIO 18, 19 (PWM)
+See the [wiring guide](docs/WIRING.md). Before driving, go through the [first-drive checklist](docs/FIRST_DRIVE.md).
 
 ## Communication Protocol
 
@@ -142,16 +148,22 @@ See [pi/config.py](pi/config.py) for the complete pin mapping. Default configura
 
 ```
 [4 bytes: frame_size (uint32, big-endian)]
-[frame_size bytes: JPEG data]
+[20 bytes: version, seven distances in mm (uint16), picture number (uint16), 2 spare]
+[JPEG data]
 ```
+
+frame_size covers everything after it. A distance of 0 means the sensor isn't answering, and 4000 means nothing in range.
 
 ### Motor Commands (Server → Pi)
 
 ```
-[1 byte: left_speed (0-255)]
+[2 bytes: version]
+[1 byte: left_speed (0-255, where 255 is 0.25 m/s)]
 [1 byte: right_speed (0-255)]
 [1 byte: left_direction (0=backward, 1=forward, 2=stop)]
 [1 byte: right_direction (0=backward, 1=forward, 2=stop)]
+[2 bytes: duration in ms (the car ends every move at 2000)]
+[2 bytes: the picture this answers, or 0 for a manual command]
 ```
 
 ## AI Control
@@ -178,7 +190,7 @@ Previous Action: [Last command + reasoning]
 ### Phase 1: Basic Testing (Current)
 
 1. **Test protocol:** `python tests/test_protocol.py`
-2. **Simulate car:** `python tests/simulate_car.py`
+2. **Simulate car:** `python -m pi.car_hardware --simulate --server localhost`
 3. **Manual control:** Test server → simulated car with keyboard
 
 ### Phase 2: Hardware Integration
@@ -199,7 +211,6 @@ Previous Action: [Last command + reasoning]
 1. Reduce latency (<200ms target)
 2. Improve prompt engineering
 3. Add obstacle detection
-4. Enable mecanum wheel patterns
 
 ## Configuration
 
@@ -260,9 +271,9 @@ jpeg_quality = 80
 - Check connection: `libcamera-hello`
 
 **Motors not responding:**
-- Verify GPIO pin numbers match your wiring
-- Check motor driver power supply
-- Test with simple GPIO script first
+- Read the last `CAR LOCKED` or `Blocked` line. The [first-drive checklist](docs/FIRST_DRIVE.md) says what each means
+- Check the car's power switch. The RoboClaw takes no power from USB
+- Run the [bench script](software/roboclaw/README.md)
 
 **Can't connect to server:**
 - Verify server IP in [pi/config.py](pi/config.py)
@@ -276,7 +287,8 @@ jpeg_quality = 80
 - Always have an emergency stop button/method ready
 - Test motors at low speeds initially
 - Ensure adequate space for car movement
-- Motors will stop automatically if connection is lost (watchdog timeout)
+- The motors stop if the connection is lost, and the RoboClaw stops them itself after a second of silence
+- After an e-stop, lost USB or a motor fault, the car stays locked until you restart its program
 - Use `Ctrl+C` to safely stop both server and Pi clients
 
 ## License
@@ -288,5 +300,4 @@ This is an experimental project. Use at your own risk.
 - [ ] Test basic hardware connectivity
 - [ ] Optimize AI inference latency
 - [ ] Implement obstacle detection
-- [ ] Enable mecanum wheel pattern discovery
 - [ ] Add memory/learning across sessions

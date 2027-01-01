@@ -50,7 +50,7 @@ JPEG bytes → PIL Image → Model input → Generate → Parse response
    - Example commands
 
 2. **Response Parsing** - Extracts:
-   - Motor command (4 numbers)
+   - Motor command (4 numbers and a duration)
    - Reasoning text
    - Falls back to safe stop on parse failure
 
@@ -63,8 +63,8 @@ JPEG bytes → PIL Image → Model input → Generate → Parse response
 **Example Interaction:**
 ```
 Prompt: "Goal: Move forward. [Camera image]. What should the car do?"
-AI Response: "COMMAND: 200,200,1,1\nREASONING: Path ahead is clear, moving forward"
-Parsed: MotorCommand(left=200, right=200, left_dir=FORWARD, right_dir=FORWARD)
+AI Response: "COMMAND: 200,200,1,1,1000\nREASONING: Path ahead is clear, moving forward"
+Parsed: MotorCommand(left=200, right=200, left_dir=FORWARD, right_dir=FORWARD, duration_ms=1000)
 ```
 
 #### 3. Network Server ([server/network_server.py](server/network_server.py))
@@ -82,7 +82,8 @@ NetworkServer
 ```
 
 **Features:**
-- Non-blocking frame reception
+- Always hands over the newest picture
+- Turns away a car running another version of the program
 - Automatic reconnection handling
 - Thread-safe command sending
 - Connection health monitoring
@@ -111,9 +112,8 @@ while running:
     3. Build prompt with goal + frame
     4. Process with vision model
     5. Parse AI response → MotorCommand
-    6. Send command to car
+    6. Send command to car, with the number of the picture it answers
     7. Update state
-    8. Repeat at target FPS
 ```
 
 ### Raspberry Pi Side (Hardware Proxy)
@@ -138,30 +138,15 @@ Camera → RGB array → PIL Image → JPEG encode → bytes
 
 #### 2. Motor Controller ([pi/motor_controller.py](pi/motor_controller.py))
 
-**Purpose:** Direct GPIO control of 4 DC motors.
+**Purpose:** Drives the two motors through a RoboClaw over USB.
 
-**Hardware:**
-- 2x L298N H-Bridge drivers
-- 4x DC motors (mecanum wheels)
-- Hardware PWM for speed control
+- One thread does all the talking to the RoboClaw. Other code asks it to move or stop, and those calls return at once.
+- It repeats the drive message 20 times a second, and asks the sensor rules before each one.
+- It compares the encoder counts with what was asked, and checks the RoboClaw's status.
+- Every move ends within 2 seconds.
+- An e-stop, lost USB or a motor fault locks the car until the program is restarted.
 
-**Architecture:**
-```
-MotorCommand → GPIO pins + PWM
-  ├── Left group (FL + RL)
-  └── Right group (FR + RR)
-```
-
-**Pin Control:**
-- Direction: 2 GPIO pins per motor (forward/backward)
-- Speed: 1 PWM pin per pair (duty cycle 0-100%)
-
-**Safety Features:**
-- Watchdog timer (stops if no command for 1s)
-- Emergency stop method
-- Graceful cleanup on exit
-
-**Simulation Mode:** Logs commands without GPIO access.
+**Simulation Mode:** Uses the simulated RoboClaw in `software/roboclaw/`, running in real time.
 
 #### 3. Network Client ([pi/network_client.py](pi/network_client.py))
 
@@ -174,9 +159,7 @@ MotorCommand → GPIO pins + PWM
 4. Handle disconnections gracefully
 
 **Protocol Implementation:**
-- Frames: `[4-byte size header][JPEG data]`
-- Commands: `[4 bytes: speeds + directions]`
-- Keep-alive through continuous frame sending
+See [Communication Protocol](#communication-protocol).
 
 #### 4. Car Hardware ([pi/car_hardware.py](pi/car_hardware.py))
 
@@ -184,20 +167,20 @@ MotorCommand → GPIO pins + PWM
 
 **Control Loop:**
 ```python
-setup() → camera, motors, network
+setup() → sensors, camera, then motors
 while running:
     1. Check connection (reconnect if needed)
-    2. Capture frame
-    3. Send frame to server
-    4. Receive command (non-blocking)
-    5. Execute command
-    6. Check watchdog
-    7. Sleep for FPS limiting
+    2. Send a numbered picture with the seven distances
+    3. Wait for the answer to that picture, or for a manual command
+    4. Make the move, stop, and let the car settle
 ```
+
+If a motor fault locks the car, it leaves the server and waits to be restarted.
 
 **Test Modes:**
 - `--test-camera`: Verify camera capture
-- `--test-motors`: Run motor sequence
+- `--test-motors`: Run each direction, wheels off the floor
+- `--test-sensors`: Show every distance sensor once
 - `--simulate`: Run without hardware
 
 ### Shared Components
@@ -212,7 +195,11 @@ class MotorCommand:
     right_speed: int     # 0-255
     left_dir: Direction  # FORWARD/BACKWARD/STOP
     right_dir: Direction # FORWARD/BACKWARD/STOP
+    duration_ms: int     # the car ends every move at 2000
+    frame_id: int        # the picture this answers, or 0 for a manual command
 ```
+
+Speed 255 is 0.25 m/s. See `shared/drive_config.py`.
 
 **Helper Methods:**
 - `forward(speed)` - Both motors forward
@@ -223,10 +210,13 @@ class MotorCommand:
 
 **Binary Format:**
 ```
-Byte 0: left_speed (0-255)
-Byte 1: right_speed (0-255)
-Byte 2: left_dir (0/1/2)
-Byte 3: right_dir (0/1/2)
+Bytes 0-1: 'C', version 2
+Byte 2:    left_speed (0-255)
+Byte 3:    right_speed (0-255)
+Byte 4:    left_dir (0/1/2)
+Byte 5:    right_dir (0/1/2)
+Bytes 6-7: duration_ms (big-endian)
+Bytes 8-9: frame_id (big-endian)
 ```
 
 ## Data Flow
@@ -247,11 +237,11 @@ Byte 3: right_dir (0/1/2)
 6. AI generates text response
    ↓ (parse)
 7. Extract MotorCommand
-   ↓ (4 bytes)
+   ↓ (10 bytes)
 8. Send command over TCP
    ↓ (network)
 9. Pi receives command
-   ↓ (GPIO)
+   ↓ (USB)
 10. Motors execute
 ```
 
@@ -260,56 +250,40 @@ Byte 3: right_dir (0/1/2)
 - Network (up): 20ms
 - AI inference: 150ms
 - Network (down): 10ms
-- GPIO: 1ms
+- RoboClaw: a few ms
 
 ### Backward Path (Error/Status)
 
 Currently minimal - connection status is implicit through TCP. Future could add:
 - Battery level
-- Sensor readings
 - Error codes
 
 ## Communication Protocol
 
 ### Frame Protocol
 
-**Sending (Pi → Server):**
-```python
-frame_size = len(jpeg_data)
-header = struct.pack('>I', frame_size)  # Big-endian uint32
-packet = header + jpeg_data
-socket.sendall(packet)
-```
+`FrameProtocol` in `shared/protocol.py` does the packing.
 
-**Receiving (Server):**
-```python
-header = recv_exact(4)
-frame_size = struct.unpack('>I', header)[0]
-jpeg_data = recv_exact(frame_size)
-```
+| Bytes | Content |
+|---|---|
+| 4 | Size of everything after this, big-endian |
+| 2 | `S`, version 2 |
+| 14 | Seven distances in mm, in the order fc, fl, fr, rl, rr, sl, sr. 0 means the sensor isn't answering, 4000 means nothing in range |
+| 2 | Picture number, 1 to 65535 |
+| 2 | Spare |
+| rest | JPEG |
 
 ### Command Protocol
 
-**Sending (Server → Pi):**
-```python
-command_bytes = struct.pack('BBBB',
-    left_speed, right_speed,
-    left_dir.value, right_dir.value)
-socket.sendall(command_bytes)
-```
-
-**Receiving (Pi):**
-```python
-data = recv_exact(4)
-left_speed, right_speed, left_dir, right_dir = struct.unpack('BBBB', data)
-```
+Ten bytes, listed under [Protocol](#protocol-sharedprotocolpy). Both messages start with a version, so a car and a
+server from different versions refuse each other instead of misreading a command.
 
 ## AI Prompt Engineering
 
 ### Prompt Structure
 
 ```
-You are controlling a robot car with mecanum wheels via camera vision.
+You are controlling a small robot car via camera vision. It has two driven wheels and turns in place.
 
 CURRENT GOAL: {goal}
 
@@ -319,7 +293,7 @@ MOTOR CONTROL:
 [Explanation of motor values]
 
 OUTPUT FORMAT (REQUIRED):
-COMMAND: <left_speed>,<right_speed>,<left_dir>,<right_dir>
+COMMAND: <left_speed>,<right_speed>,<left_dir>,<right_dir>,<duration_ms>
 REASONING: <brief explanation>
 
 EXAMPLES:
@@ -338,7 +312,7 @@ Analyze the image and provide your decision in the required format.
 2. **Examples** - Helps AI understand motor patterns
 3. **Context** - Previous actions help with continuity
 4. **Reasoning** - Provides debugging insight
-5. **Mecanum Notes** - Encourages pattern discovery
+5. **Distance sensors** - Show what the camera misses
 
 ### Future Improvements
 
@@ -356,10 +330,12 @@ Analyze the image and provide your decision in the required format.
 - Graceful shutdown (SIGINT/SIGTERM)
 
 ### Pi Side
-- Motor watchdog (stops if no command)
+- Every move ends within 2 seconds, and the RoboClaw stops by itself after 1 second of silence
 - Connection loss detection (stops motors)
-- Emergency stop button (GPIO optional)
-- Hardware PWM limits
+- Emergency stop button, wired to the RoboClaw
+- Won't move toward something close, or toward a sensor that isn't answering
+- Stays locked after an e-stop, lost USB or a motor fault until the program is restarted
+- Speed limit of 0.25 m/s
 - Graceful GPIO cleanup
 
 ### Protocol Level
@@ -384,8 +360,7 @@ Analyze the image and provide your decision in the required format.
 - TCP keep-alive
 
 **Pi:**
-- Hardware PWM (smooth motor control)
-- Dedicated threads for capture/network
+- Dedicated threads for the motors and the distance sensors
 - Low-resolution frames (640x480)
 
 ### Future Optimizations
@@ -486,7 +461,7 @@ Both configs use dataclasses for type safety and easy modification.
 
 ## Troubleshooting
 
-See [GETTING_STARTED.md](GETTING_STARTED.md) for detailed troubleshooting steps.
+See [GETTING_STARTED.md](docs/GETTING_STARTED.md) for detailed troubleshooting steps.
 
 ## Future Architecture Changes
 

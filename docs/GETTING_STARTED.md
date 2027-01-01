@@ -15,8 +15,9 @@ This guide will walk you through setting up and running the AI Car Control Syste
 - Raspberry Pi 4 Model B (2GB+ RAM)
 - Raspberry Pi OS Lite (64-bit)
 - Pi Camera Module 3
-- L298N motor drivers (x2)
-- DC motors (x4)
+- RoboClaw 2x7A motor controller
+- Two gearmotors with encoders
+- Seven HC-SR04 distance sensors
 - Power supplies (separate for Pi and motors)
 
 ## Step-by-Step Setup
@@ -88,7 +89,7 @@ In a new terminal:
 ```bash
 cd /path/to/robotcar
 source venv/bin/activate
-python tests/simulate_car.py --host localhost --fps 5
+python -m pi.car_hardware --simulate --server localhost
 ```
 
 You should see:
@@ -178,28 +179,10 @@ Save and exit (Ctrl+O, Enter, Ctrl+X).
 
 ### Part 4: Hardware Assembly
 
-#### 1. Connect Motors to L298N Drivers
+#### 1. Connect the Motor Controller and Sensors
 
-**Driver 1 (Front wheels):**
-- IN1 → GPIO 17 (FL forward)
-- IN2 → GPIO 27 (FL backward)
-- IN3 → GPIO 22 (FR forward)
-- IN4 → GPIO 23 (FR backward)
-- ENA → GPIO 12 (FL PWM)
-- ENB → GPIO 13 (FR PWM)
-
-**Driver 2 (Rear wheels):**
-- IN1 → GPIO 5 (RL forward)
-- IN2 → GPIO 6 (RL backward)
-- IN3 → GPIO 16 (RR forward)
-- IN4 → GPIO 26 (RR backward)
-- ENA → GPIO 18 (RL PWM)
-- ENB → GPIO 19 (RR PWM)
-
-**Power:**
-- Connect motor power supply (6xAA) to motor driver 12V input
-- Connect GND between Pi and motor drivers (IMPORTANT!)
-- DO NOT connect motor 12V to Pi
+Follow the [wiring guide](WIRING.md). Then use the [first-drive checklist](FIRST_DRIVE.md), which puts the tests below
+in a safe order.
 
 #### 2. Connect Camera
 
@@ -229,13 +212,13 @@ Should show 10 successful frame captures.
 
 #### 2. Test Motors (BE CAREFUL!)
 
-⚠️ **Warning:** Motors will actually move! Ensure car is elevated or has room to move.
+⚠️ **Warning:** The wheels will turn, and this test ignores the distance sensors. Lift the car so both wheels are off the floor.
 
 ```bash
 python3 -m pi.car_hardware --test-motors
 ```
 
-You should see/hear each motor group activate briefly.
+It asks you to confirm first. Then both wheels turn forward, backward, left and right.
 
 ### Part 6: Full System Test
 
@@ -347,7 +330,7 @@ sudo usermod -a -G gpio $USER
 - Lower frame rate (try 5 FPS)
 
 **Car not responding**
-- Check motor watchdog timeout in pi/config.py
+- Read the last `CAR LOCKED` or `Blocked` line. The [first-drive checklist](FIRST_DRIVE.md) says what each means
 - Verify motor power supply
 - Check GPIO connections
 
@@ -381,7 +364,7 @@ Once everything is working:
 - Test at low speeds first
 - Clear area of obstacles
 - Monitor battery levels
-- Motors stop on connection loss (1s timeout)
+- The motors stop if the connection is lost. After an e-stop or a motor fault, restart the program on the Pi
 
 ## Getting Help
 
