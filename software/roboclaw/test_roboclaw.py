@@ -63,8 +63,8 @@ def test_setup_writes_and_saves_every_setting(new):
     for s in (r.port.s, r.port.saved):
         assert s["timeout"] == 10
         assert (s["vmin"], s["vmax"]) == (96, 340)
-        assert s["pins"][0] == 0x81
-        assert s["imax"] == [500, 500]
+        assert s["pins"][0] == 0xC1
+        assert s["imax"] == [1500, 1500]
         assert [p[3] for p in s["pid"]] == [10700, 10700]
         assert s["config"] == 0x8003
     assert s["pid"][0][:3] == [65536, 32768, 16384]
@@ -77,6 +77,53 @@ def test_setup_changes_nothing_if_you_say_no():
 def test_setup_run_twice_has_nothing_to_change():
     r = Rig(["y"]); r.bench.setup(); r.bench.setup()
     assert "already" in r.text
+
+def test_setup_accepts_a_current_limit_that_reads_back_a_hair_low():
+    # Seen on the real board, January 1, 2027: 15A reads back as 14.99A
+    r = Rig(["y"]); r.port.s["imax"] = [498, 498]; r.port.limit_rounding = 1
+    r.bench.setup()
+    assert r.port.saved and r.bench.check()
+
+def test_setup_still_refuses_a_current_limit_that_is_really_wrong():
+    r = Rig(["y"]); r.port.s["imax"] = [498, 498]; r.port.limit_rounding = -50
+    with pytest.raises(Problem, match="current limit"):
+        r.bench.setup()
+    assert not r.port.saved
+
+def test_setup_leaves_room_for_braking():
+    # A braking limit of 0 stopped the real board from obeying "stop"
+    r = Rig(["y"]); r.bench.setup()
+    assert min(r.port.s["iregen"] + r.port.s["imax"]) >= 1499
+
+def test_setup_raises_a_5_amp_limit_to_the_factory_value():
+    # January 1, 2027: false readings above 5A kept a motor from starting
+    r = Rig(["y", "y"]); r.bench.setup(); r.port.s["imax"] = [498, 498]; r.port.saved = None
+    r.bench.setup()
+    assert r.port.saved["imax"] == [1500, 1500]
+
+def test_setup_repairs_a_braking_limit_of_zero():
+    r = Rig(["y", "y"]); r.bench.setup(); r.port.s["iregen"] = [0, 0]; r.port.saved = None
+    assert "braking" in " ".join(n for n, now, goal, _ in r.bench._wanted() if now != goal)
+    r.bench.setup()
+    assert r.port.saved and r.port.s["iregen"] == [1500, 1500]
+
+def test_stop_raises_the_alarm_if_the_board_keeps_the_power_on():
+    r = Rig(); r.port.s["iregen"] = [0, 0]
+    r.rc.drive_power(0.15, 0)
+    with pytest.raises(Problem, match="(?i)switch the power off"):
+        r.bench.stop()
+
+def test_losing_usb_is_reported_plainly():
+    r = Rig(); r.port.unplugged = True
+    with pytest.raises(CommError, match="USB"):
+        r.rc.volts()
+    with pytest.raises(CommError, match="USB"):
+        r.rc.drive_power(0, 0)
+
+def test_stop_is_satisfied_when_a_latched_board_refuses_commands_but_has_no_power_on():
+    r = configured(); r.port.refuses_commands_when_latched = True
+    r.port.estop_latched = True; r.port.target = [0, 0]
+    r.bench.stop()
 
 def test_setup_keeps_a_measured_top_speed():
     r = Rig(["y"])
@@ -241,9 +288,8 @@ def test_you_are_warned_if_the_usb_link_dies_while_moving():
     def pull(dt):
         if r.port.target != [0, 0]: r.port.dead = True
     r.clock.listeners.append(pull)
-    with pytest.raises(CommError):
+    with pytest.raises(Problem, match="SWITCH THE POWER OFF"):
         r.bench.spin()
-    assert "Press the e-stop" in r.text
 
 
 # losing the computer
@@ -274,6 +320,36 @@ def test_top_refuses_full_power_if_the_count_runs_backward():
     with pytest.raises(Problem):
         r.bench.top()
     assert r.port.fastest < 0.2 * 10700 and r.stopped
+
+
+# flags
+
+def test_startup_noise_does_not_block_a_step():
+    # Every power-on of the real board, January 1, 2027
+    r = configured(["y", "y"]); r.port.latched_flags = 0x23073000
+    assert r.bench.spin() is True
+    assert "startup" in r.text
+
+def test_a_leftover_current_error_does_not_block_a_step():
+    # January 1, 2027: set by ordinary stops and starts, with nothing wrong
+    r = configured(["y", "y"]); r.port.latched_flags = 0x00003000
+    assert r.bench.spin() is True
+
+def test_a_real_fault_still_blocks_and_shows_the_raw_code():
+    r = configured(); r.port.extra_status = 0x00000080
+    with pytest.raises(Problem, match="right motor driver fault.*0x00000080"):
+        r.bench.spin()
+    assert r.port.fastest == 0
+
+def test_startup_noise_cannot_hide_a_fault_that_is_still_there():
+    r = configured(); r.port.latched_flags = 0x23073000; r.port.extra_status = 0x0040
+    with pytest.raises(Problem, match="left motor driver fault"):
+        r.bench.spin()
+
+def test_flags_seen_while_moving_are_reported():
+    r = configured(["y"]); r.port.flags_when_moving = 0x00001000
+    r.bench.top()
+    assert "left current error" in r.text and "0x00001000" in r.text
 
 
 # speed control

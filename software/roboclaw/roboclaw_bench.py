@@ -17,10 +17,14 @@ import argparse
 import sys
 import time
 
-from roboclaw import ESTOP_LATCHING, FAULTS, WARNINGS, CommError, RoboClaw
+from roboclaw import ESTOP_LATCHING, FAULTS, JUST_STARTED, WARNINGS, CommError, RoboClaw
 
 SIDES = ("LEFT", "RIGHT")
-MIN_VOLTS, TIMEOUT, MAX_AMPS, START_SPEED = 9.6, 1.0, 5.0, 10700
+MIN_VOLTS, TIMEOUT, START_SPEED = 9.6, 1.0, 10700
+# The factory value. The motors can't draw more than 5.5A, but this board misreads the
+# current at low power, often far above 5A, and a 5A limit made it hold a motor still.
+MAX_AMPS = 15.0
+BRAKING_AMPS = 15.0  # the factory value. At 0 the board ignores stop commands
 DEFAULT_PID = (65536, 32768, 16384)
 SLOW = 0.15
 SAFE_VOLTS = (10.2, 13.0)
@@ -61,6 +65,7 @@ def choose_port(ports):
 class Bench:
     def __init__(self, rc, clock=time, ask=input, say=print):
         self.rc, self.clock, self.ask, self.say = rc, clock, ask, say
+        self.seen = 0  # every status flag seen while moving
 
     # shared pieces
     def _yes(self, question):
@@ -70,18 +75,27 @@ class Bench:
                 return answer[0] == "y"
 
     def stop(self):
-        for _ in range(5):
+        """Stop, and check the power really went to 0. The board can accept a stop and not obey it."""
+        silent = 0
+        for _ in range(20):
             try:
                 self.rc.drive_power(0, 0)
-                return
             except CommError:
-                self.clock.sleep(0.05)
+                pass  # with the e-stop on, the board may refuse
+            try:
+                if not any(self.rc.power()):
+                    return
+            except CommError:
+                silent += 1
+                if silent == 5:
+                    break
+            self.clock.sleep(0.05)
         try:
             if self.rc.status() & 1:
                 return  # the e-stop is holding the motors
         except CommError:
             pass
-        self.say("!! COULD NOT CONFIRM THE MOTORS STOPPED. Press the e-stop or switch off now.")
+        raise Problem("!! THE MOTORS DID NOT STOP. SWITCH THE POWER OFF NOW.")
 
     def _wanted(self):
         """(name, current, wanted, function that sets it) for each setting."""
@@ -96,8 +110,11 @@ class Bench:
         rows.append(("E-stop button mode", hex(rc.pin_modes()[0]), hex(ESTOP_LATCHING),
                      lambda: rc.set_s3_mode(ESTOP_LATCHING)))
         for m, side in enumerate(SIDES):
-            rows.append((f"{side} current limit (A)", rc.current_limit(m), MAX_AMPS,
-                         lambda m=m: rc.set_current_limit(m, MAX_AMPS)))
+            for what, amps, goal in zip(("current", "braking"), rc.current_limit(m), (MAX_AMPS, BRAKING_AMPS)):
+                if abs(amps - goal) <= 0.05:  # the board reads limits back a hair low
+                    amps = goal
+                rows.append((f"{side} {what} limit (A)", amps, goal,
+                             lambda m=m: rc.set_current_limit(m, MAX_AMPS, BRAKING_AMPS)))
         for m, side in enumerate(SIDES):
             p, i, d, q = now = rc.speed_tuning(m)
             pid = (p, i, d) if p or i or d else DEFAULT_PID
@@ -107,8 +124,21 @@ class Bench:
         return rows
 
     def _faults(self):
+        """What is wrong right now, as text. Ignores the false alarms every power-on leaves behind."""
         status = self.rc.status()
-        return [text for bit, text in FAULTS.items() if status & bit]
+        if status & JUST_STARTED:
+            self.say(f"(Cleared old startup flags: {status:#010x})")
+            self.clock.sleep(0.6)
+            status = self.rc.status()
+        found = [text for bit, text in FAULTS.items() if status & bit]
+        return found + [f"code {status:#010x}"] if found else []
+
+    def _say_flags(self):
+        """Report any fault or warning seen since last time."""
+        found = [text for bit, text in {**FAULTS, **WARNINGS}.items() if self.seen & bit]
+        if found:
+            self.say(f"    flags seen: {', '.join(found)} ({self.seen:#010x})")
+        self.seen = 0
 
     def _ready_to_move(self):
         todo = [name for name, now, goal, _ in self._wanted() if now != goal]
@@ -129,6 +159,7 @@ class Bench:
         while self.clock.time() - start < seconds - 1e-6:
             command()
             self.clock.sleep(0.05)
+            self.seen |= self.rc.status()
             if watch:
                 watch()
         span = self.clock.time() - start
@@ -297,9 +328,12 @@ class Bench:
                     self._hold(lambda: self._one(m, step / 20), 0.1)
                 self._hold(lambda: self._one(m, 1), 0.5)
                 rate = self._hold(lambda: self._one(m, 1), 1.0)[m]
+                for step in range(19, -1, -1):  # ease down: a sudden stop could trip the braking limit
+                    self._hold(lambda: self._one(m, step / 20), 0.1)
             finally:
                 self.stop()
             self.say(f"  {rate:.0f} counts/s, about {rate / 3200 * 60:.0f} turns a minute")
+            self._say_flags()
             if not 5000 <= rate <= 16000:
                 raise Problem(f"{side} top speed looks wrong. I expected about {START_SPEED}. Nothing was saved.")
             found.append(round(rate))
@@ -335,12 +369,15 @@ class Bench:
             try:
                 self._hold(push, 1.0, watch)
                 rates = self._hold(push, 1.0, watch)
+                for step in range(9, -1, -1):
+                    self._hold(lambda: self.rc.drive_speed(target * step / 10, target * step / 10), 0.1)
             finally:
                 self.stop()
             off = [abs(r - target) / abs(target) for r in rates]
             ok = max(off) <= 0.05
             good &= ok
             self.say(f"  asked {target:+d}: left {rates[0]:+.0f}, right {rates[1]:+.0f}   {'good' if ok else 'more than 5% off'}")
+            self._say_flags()
             self.clock.sleep(0.7)
         self.say("Speed control works." if good else "Speed control needs tuning. Send me these numbers.")
         return good

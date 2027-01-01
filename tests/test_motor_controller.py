@@ -62,7 +62,8 @@ def test_it_starts_when_the_bench_settings_are_in_place():
     ("timeout", 0, "goes quiet"),
     ("vmin", 60, "battery"),
     ("pins", [0, 0, 0, 0, 0], "E-stop"),
-    ("imax", [1500, 500], "LEFT current limit"),
+    ("imax", [500, 1500], "LEFT current limit"),
+    ("iregen", [1500, 0], "RIGHT braking limit"),  # at 0 the board ignores a stop
 ])
 def test_it_refuses_to_start_if_a_safety_setting_is_wrong(setting, value, named):
     r = Rig()

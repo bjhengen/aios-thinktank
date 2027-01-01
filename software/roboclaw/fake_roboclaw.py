@@ -50,15 +50,22 @@ class FakePort:
         self.fastest = 0.0
         self.saved = None
         self.corrupt_next, self.dead = 0, False
+        self.unplugged = False
+        self.latched_flags = 0        # shown by one status reading, then gone
+        self.flags_when_moving = 0
+        self.false_overcurrent = [False, False]  # the board cuts the power on a bad reading, so no movement
+        self.refuses_commands_when_latched = False
         # settings
-        self.s = dict(timeout=0, vmin=60, vmax=340, offset=0, pins=[0, 0, 0, 0, 0],
-                      imax=[1500, 1500], config=0x8000,
+        self.stop_ignored_above = None  # counts/s; above this a sudden stop trips the braking limit
+        self.limit_rounding = 0      # real boards can read a current limit back 0.01A low
+        self.s = dict(timeout=0, vmin=60, vmax=340, offset=0, pins=[0, 0, 0, 0, 0], pwm_mode=[0, 0],
+                      imax=[1500, 1500], iregen=[1499, 1499], config=0x8000,
                       pid=[[65536, 32768, 16384, 44000], [65536, 32768, 16384, 44000]])
 
     # physics
     def wheel_speed(self, m):
         """Real wheel speed in counts/s. Positive rolls the car forward."""
-        if self.estop_latched:
+        if self.estop_latched or self.false_overcurrent[m]:
             return 0.0
         if self.mode[m] == "duty":
             return self.target[m] / 32767 * self.top_speed[m] * self.motor_wires[m]
@@ -72,7 +79,7 @@ class FakePort:
 
     def _tick(self, dt):
         if self.estop_press_at is not None and self.clock.now >= self.estop_press_at:
-            if self.s["pins"][0] in (0x81, 0):
+            if self.s["pins"][0] in (0xC1, 0):  # firmware 4.3 and newer; 0x81 does nothing
                 self.estop_latched = True
         t = self.s["timeout"] / 10
         if t and self.clock.now - self.last_rx > t:
@@ -89,6 +96,9 @@ class FakePort:
 
     # serial port interface
     def reset_input_buffer(self):
+        if self.unplugged:
+            import termios
+            raise termios.error(6, "Device not configured")  # what the Mac really does
         self.rx = b""
 
     def read(self, n):
@@ -113,6 +123,8 @@ class FakePort:
             return
         if crc16(packet[:-2]) != struct.unpack(">H", packet[-2:])[0]:
             return
+        if self.estop_latched and self.refuses_commands_when_latched and cmd in (34, 37):
+            return
         if self._apply(cmd, body[:-2]):
             self.rx = b"\xff"
 
@@ -124,6 +136,10 @@ class FakePort:
             return p(">H", self.volts)
         if cmd == 15:
             return p(">B", s["timeout"])
+        if cmd == 149:
+            return bytes(s["pwm_mode"])
+        if cmd == 48:
+            return p(">hh", *(int(t) if m == "duty" else 0 for t, m in zip(self.target, self.mode)))
         if cmd == 49:
             return p(">hh", *self.amps)
         if cmd in (55, 56):
@@ -137,12 +153,18 @@ class FakePort:
         if cmd == 82:
             return p(">H", self.temp)
         if cmd == 90:
-            status = self.extra_status | (1 if self.estop_latched else 0)
+            status = self.extra_status | self.latched_flags | (1 if self.estop_latched else 0)
+            self.latched_flags = 0
+            if any(self.target):
+                status |= self.flags_when_moving
+            for m in (0, 1):
+                if self.false_overcurrent[m] and self.target[m]:
+                    status |= 0x10000 << m
             return p(">I", status) if self.new else p(">H", status & 0xFFFF)
         if cmd == 99:
             return p(">H", s["config"])
         if cmd in (135, 136):
-            return p(">II", s["imax"][cmd - 135], 0)
+            return p(">II", s["imax"][cmd - 135], s["iregen"][cmd - 135])
         return None
 
     def _apply(self, cmd, d):
@@ -155,7 +177,14 @@ class FakePort:
         elif cmd in (32, 33):
             self.mode[cmd - 32], self.target[cmd - 32] = "duty", u(">h", d)[0]
         elif cmd == 34:
-            self.mode, self.target = ["duty"] * 2, list(u(">hh", d))
+            self.mode = ["duty"] * 2
+            for m, new in enumerate(u(">hh", d)):
+                # Real board, January 1, 2027: with the braking limit at 0 it accepts
+                # a stop but keeps the power on.
+                big_drop = abs(self.target[m]) - abs(new) > 0.2 * 32767
+                tripped = self.stop_ignored_above and big_drop and abs(self.wheel_speed(m)) > self.stop_ignored_above
+                if not tripped and (s["iregen"][m] or abs(new) >= abs(self.target[m])):
+                    self.target[m] = new
         elif cmd == 37:
             self.mode, self.target = ["speed"] * 2, list(u(">ii", d))
         elif cmd == 57:
@@ -174,7 +203,9 @@ class FakePort:
         elif cmd == 98:
             s["config"] = u(">H", d)[0]
         elif cmd in (133, 134):
-            s["imax"][cmd - 133] = u(">II", d)[0]
+            limit, regen = u(">II", d)
+            s["imax"][cmd - 133] = limit - self.limit_rounding
+            s["iregen"][cmd - 133] = regen and regen - self.limit_rounding
         else:
             return False
         return True
