@@ -37,6 +37,7 @@ class NetworkClient:
         self.port = port or config.server_port
         self.socket = None
         self.connected = False
+        self._received = bytearray()  # bytes of a command that hasn't fully arrived
 
         logger.info(f"NetworkClient initialized for {self.host}:{self.port}")
 
@@ -54,6 +55,7 @@ class NetworkClient:
             self.socket.settimeout(config.connection_timeout)
             self.socket.connect((self.host, self.port))
 
+            self._received.clear()
             self.connected = True
             logger.info("Connected to server successfully")
             return True
@@ -105,6 +107,7 @@ class NetworkClient:
             else:
                 frame_packet = FrameProtocol.encode_frame(jpeg_data)
 
+            self.socket.settimeout(config.send_timeout)
             self.socket.sendall(frame_packet)
 
             logger.debug(f"Sent frame: {len(jpeg_data)} bytes"
@@ -130,26 +133,24 @@ class NetworkClient:
             return None
 
         try:
-            # Set timeout
             self.socket.settimeout(timeout)
-
-            # Receive 4 bytes
-            data = bytearray()
-            while len(data) < COMMAND_SIZE:
-                chunk = self.socket.recv(COMMAND_SIZE - len(data))
+            while len(self._received) < COMMAND_SIZE:
+                chunk = self.socket.recv(COMMAND_SIZE - len(self._received))
                 if not chunk:
                     logger.warning("Server closed connection")
                     self.connected = False
                     return None
-                data.extend(chunk)
+                self._received.extend(chunk)
 
             # Parse command
-            command = MotorCommand.from_bytes(bytes(data))
+            data = bytes(self._received)
+            self._received.clear()
+            command = MotorCommand.from_bytes(data)
             logger.debug(f"Received command: {command}")
             return command
 
         except socket.timeout:
-            # This is normal - no command available
+            # This is normal - no command available, or only part of one so far
             return None
         except Exception as e:
             logger.error(f"Error receiving command: {e}")
@@ -165,18 +166,16 @@ class NetworkClient:
         """
         return self.connected
 
-    def reconnect_loop(self, retry_delay: float = None) -> None:
+    def reconnect_loop(self, keep_trying: Callable[[], bool] = lambda: True) -> None:
         """
-        Keep trying to reconnect until successful.
+        Keep trying to connect until it works or keep_trying() returns False.
 
-        Args:
-            retry_delay: Seconds between retry attempts (default: from config)
+        Checks keep_trying() often, so Ctrl-C doesn't have to wait out the delay.
         """
-        retry_delay = retry_delay or config.reconnect_delay
-
-        while not self.connected:
-            logger.info("Attempting to reconnect...")
+        while not self.connected and keep_trying():
             if self.connect():
                 return
-            logger.info(f"Reconnect failed, retrying in {retry_delay}s...")
-            time.sleep(retry_delay)
+            logger.info(f"Retrying in {config.reconnect_delay}s...")
+            retry_at = time.monotonic() + config.reconnect_delay
+            while time.monotonic() < retry_at and keep_trying():
+                time.sleep(0.05)

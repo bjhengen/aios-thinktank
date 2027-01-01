@@ -8,6 +8,7 @@ Raspberry Pi (hardware proxy).
 import socket
 import threading
 import time
+from dataclasses import replace
 from typing import Optional, Callable
 from queue import Queue, Empty
 
@@ -148,18 +149,20 @@ class CarConnection:
         except Empty:
             return None
 
-    def send_command(self, command: MotorCommand) -> bool:
+    def send_command(self, command: MotorCommand, frame_id: int = 0) -> bool:
         """
         Send a motor command to the car.
 
         Args:
             command: MotorCommand to send
+            frame_id: The picture this answers. 0 means it isn't an answer, and
+                the car acts on it at once (manual mode, or a final stop).
 
         Returns:
             True if sent successfully, False otherwise
         """
         try:
-            command_bytes = command.to_bytes()
+            command_bytes = replace(command, frame_id=frame_id).to_bytes()
             self.conn.sendall(command_bytes)
 
             if config.log_commands:

@@ -28,6 +28,9 @@ class CameraStreamer:
     """
     Handles camera capture and frame encoding.
 
+    Test pictures are made only when asked for. The motors are real even if the
+    camera library is missing, so that has to be an error.
+
     Uses Picamera2 for Pi Camera Module 3.
     """
 
@@ -38,7 +41,7 @@ class CameraStreamer:
         Args:
             simulate: If True, generate test images instead of using camera
         """
-        self.simulate = simulate or (Picamera2 is None)
+        self.simulate = simulate
         self.camera = None
         self.frame_count = 0
         self.start_time = time.time()

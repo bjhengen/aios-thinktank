@@ -2,27 +2,29 @@
 """
 Main Raspberry Pi hardware control script.
 
-This is the main entry point for the Pi side. It:
-1. Connects to the server
-2. Captures camera frames
-3. Reads ultrasonic sensors
-4. Streams frames + sensor data to server
-5. Receives motor commands
-6. Executes motor commands with dead-RL compensation
+The car stops and looks. It sends the server one picture, waits for the answer
+to that picture, makes the move, stops, and sends the next one.
+
+In manual mode the server sends commands without waiting for pictures. Those
+act at once, and a newer one replaces the move in progress.
+
+If the motor controller locks the car, this program stays running but won't
+move or talk to the server until it is stopped and started again.
 """
 
 import sys
 import time
 import signal
 import argparse
-import threading
+from typing import Callable, Optional
 
 from pi.camera_streamer import CameraStreamer
 from pi.motor_controller import MotorController
-from pi.ultrasonic_sensors import UltrasonicSensors
+from pi.ultrasonic_sensors import UltrasonicSensors, show_readings
 from pi.network_client import NetworkClient
 from pi.config import config
-from shared.protocol import SensorData, Direction
+from shared.obstacles import NAMES, watched
+from shared.protocol import MotorCommand, SensorData
 from shared.utils import setup_logging
 
 
@@ -36,226 +38,173 @@ class CarHardware:
     Orchestrates camera, motors, sensors, and network communication.
     """
 
-    # How often the sensor watchdog checks (seconds)
-    SENSOR_CHECK_INTERVAL = 0.05  # 50ms = 20Hz
-
     def __init__(self, simulate: bool = False):
         self.simulate = simulate
+        self.running = True
         self.camera = CameraStreamer(simulate=simulate)
-        self.motors = MotorController(simulate=simulate)
-        self.sensors = UltrasonicSensors(simulate=simulate)
+        self.motors = MotorController(guard=self.why_blocked, simulate=simulate)
+        self.sensors = UltrasonicSensors(simulate=simulate,
+                                         watching=lambda: watched(*self.motors.heading()))
         self.network = NetworkClient()
-        self.running = False
-        self._last_command = None
-        self._sensor_lock = threading.Lock()
+        self._frame_id = 0
+        self._clean = False
 
         logger.info(f"CarHardware initialized (simulate={simulate})")
 
+    # ---- starting and finishing ----
+
     def setup(self) -> None:
-        """Set up all hardware components."""
+        """Set up all hardware. The motors come last, so nothing can move if another part fails."""
         logger.info("Setting up hardware...")
+        self.sensors.setup()
+        self.sensors.start()
+        self.camera.setup()
+        self.motors.setup()
+        logger.info("Hardware setup complete")
 
-        try:
-            self.camera.setup()
-            self.motors.setup()
-            self.sensors.setup()
-            logger.info("Hardware setup complete")
+    def shut_down(self) -> None:
+        """
+        Ask the car to stop and the program to finish.
 
-        except Exception as e:
-            logger.error(f"Hardware setup failed: {e}")
-            raise
+        Safe to call from a signal handler, because it only sets flags. The
+        motor thread sees its flag and stops the motors.
+        """
+        self.running = False
+        self.motors.closing = True
 
     def cleanup(self) -> None:
-        """Clean up all hardware resources."""
-        logger.info("Cleaning up hardware...")
-
-        try:
-            self.motors.emergency_stop()
-            self.motors.cleanup()
-        except Exception as e:
-            logger.error(f"Error cleaning up motors: {e}")
-
-        try:
-            self.sensors.cleanup()
-        except Exception as e:
-            logger.error(f"Error cleaning up sensors: {e}")
-
-        try:
-            self.camera.cleanup()
-        except Exception as e:
-            logger.error(f"Error cleaning up camera: {e}")
-
-        try:
-            self.network.disconnect()
-        except Exception as e:
-            logger.error(f"Error disconnecting network: {e}")
-
+        """Clean up all hardware resources, motors first."""
+        if self._clean:
+            return
+        self._clean = True
+        for name, clean in (("motors", self.motors.cleanup), ("sensors", self.sensors.cleanup),
+                            ("camera", self.camera.cleanup), ("network", self.network.disconnect)):
+            try:
+                clean()
+            except Exception as e:
+                logger.error(f"Error cleaning up {name}: {e!r}")
+            if name == "motors":
+                logger.info("Motors stopped")
         logger.info("Cleanup complete")
 
-    def _read_sensors(self) -> SensorData:
-        """Read all connected sensors and return SensorData."""
-        readings = {}
-        # Read FL, FR, RL, RR (skip FC — disconnected)
-        for key in ['fl', 'fr', 'rl', 'rr']:
-            reading = self.sensors.read_sensor(key.upper())
-            if reading and reading.valid:
-                readings[key] = int(reading.distance_cm * 10)  # cm → mm
-            else:
-                readings[key] = 0
+    # ---- obstacles ----
 
-        return SensorData(
-            fc=0,  # FC disconnected
-            fl=readings.get('fl', 0),
-            fr=readings.get('fr', 0),
-            rl=readings.get('rl', 0),
-            rr=readings.get('rr', 0),
-        )
-
-    def _check_emergency_stop(self, sensor_data: SensorData, command) -> bool:
+    def why_blocked(self, left: float, right: float) -> Optional[str]:
         """
-        Check if we need to emergency-block a command based on sensor data.
+        Why the car may not move this way right now, or None.
 
-        Returns True if the command should be blocked.
+        The motor thread asks before every drive message. Only sensors facing
+        the motion count, so something touching the front doesn't stop the car
+        from backing away.
         """
-        if command is None:
-            return False
+        distances = self.sensors.distances()
+        for key, closest in watched(left, right).items():
+            if key not in distances:
+                return f"the {NAMES[key]} sensor isn't answering"
+            if distances[key] < closest:
+                return f"{NAMES[key]} sees something at {distances[key]:.1f} cm (limit {closest:.0f})"
+        return None
 
-        stop_dist_mm = int(config.collision_stop_distance * 10)
+    # ---- stop and look ----
 
-        is_moving = (command.left_dir != Direction.STOP or
-                     command.right_dir != Direction.STOP)
-
-        if not is_moving:
-            return False
-
-        # Check front sensors for any command with forward component
-        if command.left_dir == Direction.FORWARD or command.right_dir == Direction.FORWARD:
-            front_readings = [sensor_data.fl, sensor_data.fr]
-            for dist_mm in front_readings:
-                if 0 < dist_mm < stop_dist_mm:
-                    logger.warning(f"SENSOR BLOCK: Front obstacle at {dist_mm/10:.1f}cm — blocking movement")
-                    self.motors.emergency_stop()
-                    return True
-
-        # Check rear sensors for any command with backward component
-        if command.left_dir == Direction.BACKWARD or command.right_dir == Direction.BACKWARD:
-            rear_readings = [sensor_data.rl, sensor_data.rr]
-            for dist_mm in rear_readings:
-                if 0 < dist_mm < stop_dist_mm:
-                    logger.warning(f"SENSOR BLOCK: Rear obstacle at {dist_mm/10:.1f}cm — blocking movement")
-                    self.motors.emergency_stop()
-                    return True
-
-        # For rotations (opposite directions), check ALL sensors
-        is_rotation = (command.left_dir != command.right_dir and
-                       command.left_dir != Direction.STOP and
-                       command.right_dir != Direction.STOP)
-        if is_rotation:
-            all_readings = [sensor_data.fl, sensor_data.fr,
-                            sensor_data.rl, sensor_data.rr]
-            for dist_mm in all_readings:
-                if 0 < dist_mm < stop_dist_mm:
-                    logger.warning(f"SENSOR BLOCK: Obstacle at {dist_mm/10:.1f}cm — blocking rotation")
-                    self.motors.emergency_stop()
-                    return True
-
-        return False
-
-    def _sensor_watchdog(self) -> None:
-        """Background thread: continuously check sensors and emergency-stop if too close."""
-        logger.info("Sensor watchdog started (20Hz)")
-        while self.running:
-            try:
-                with self._sensor_lock:
-                    sensor_data = self._read_sensors()
-                if self._last_command and self._check_emergency_stop(sensor_data, self._last_command):
-                    logger.warning("WATCHDOG: Emergency stop triggered")
-                    self._last_command = None  # Clear so we don't keep blocking
-            except Exception as e:
-                logger.error(f"Sensor watchdog error: {e}")
-            time.sleep(self.SENSOR_CHECK_INTERVAL)
-        logger.info("Sensor watchdog stopped")
+    def _ready(self) -> bool:
+        """True while it makes sense to carry on with the current step."""
+        return self.running and not self.motors.fault and self.network.is_connected()
 
     def run(self) -> None:
-        """
-        Main control loop.
-
-        Continuously:
-        1. Read sensors
-        2. Capture frame
-        3. Send frame + sensor data to server
-        4. Receive command
-        5. Check emergency stop
-        6. Execute command
-        """
-        logger.info("Starting main control loop")
-        self.running = True
-
-        # Start sensor watchdog thread
-        watchdog = threading.Thread(target=self._sensor_watchdog, daemon=True)
-        watchdog.start()
-
-        logger.info("Connecting to server...")
-        self.network.reconnect_loop()
-
-        frame_count = 0
-        last_fps_log = time.time()
-
+        """Send a picture, wait for the answer, move, repeat."""
         try:
             while self.running:
-                if not self.network.is_connected():
-                    logger.warning("Lost connection to server, reconnecting...")
-                    self.motors.emergency_stop()
-                    self.network.reconnect_loop()
-
-                # Read sensors
-                sensor_data = self._read_sensors()
-
-                # Capture frame
-                frame_data = self.camera.capture_frame()
-                if frame_data is None:
-                    logger.warning("Failed to capture frame")
-                    time.sleep(0.1)
-                    continue
-
-                # Send frame with sensor data
-                if not self.network.send_frame(frame_data, sensor_data=sensor_data):
-                    logger.error("Failed to send frame")
-                    continue
-
-                frame_count += 1
-
-                # Receive command from server
-                command = self.network.receive_command(timeout=0.05)
-                if command:
-                    # Check sensor-based emergency stop before executing
-                    if not self._check_emergency_stop(sensor_data, command):
-                        self.motors.execute_command(command)
-                        self._last_command = command  # Watchdog uses this
-                    else:
-                        self._last_command = None
-
-                # Check motor watchdog
-                self.motors.check_watchdog()
-
-                # Log FPS periodically
-                if time.time() - last_fps_log > 10.0:
-                    fps = self.camera.get_fps()
-                    distances = sensor_data.to_dict()
-                    active = {k: v for k, v in distances.items() if v is not None}
-                    logger.info(f"FPS: {fps:.1f}, Frames: {frame_count}, Sensors: {active}")
-                    last_fps_log = time.time()
-
-                # Rate limiting
-                time.sleep(1.0 / config.camera_fps)
-
-        except KeyboardInterrupt:
-            logger.info("Control loop interrupted by user")
-        except Exception as e:
-            logger.error(f"Error in control loop: {e}", exc_info=True)
+                if self.motors.fault:
+                    self._stay_locked()
+                elif not self.network.is_connected():
+                    self.network.reconnect_loop(lambda: self.running and not self.motors.fault)
+                else:
+                    self._look_and_move()
         finally:
-            self.running = False
-            self.motors.emergency_stop()
+            self.motors.stop("the main loop ended")
+
+    def _look_and_move(self) -> None:
+        frame_id = self._send_picture()
+        if frame_id is None:
+            time.sleep(0.1)
+            return
+        command = self._wait_for_command(frame_id)
+        if command:
+            self._make_move(command)
+
+    def _send_picture(self) -> Optional[int]:
+        """Send a picture with the latest distances. Returns its number, or None if it didn't go."""
+        picture = self.camera.capture_frame()
+        if picture is None:
+            return None
+        self._frame_id = self._frame_id % 65535 + 1  # 1 to 65535; 0 means "not an answer"
+        distances = SensorData(**self.sensors.header_values(), frame_id=self._frame_id)
+        logger.info(f"Picture {self._frame_id}, distances {distances.to_dict()}")
+        return self._frame_id if self.network.send_frame(picture, sensor_data=distances) else None
+
+    def _wait_for_command(self, frame_id: int) -> Optional[MotorCommand]:
+        """Wait for the answer to this picture, or for a manual command."""
+        give_up = time.monotonic() + config.answer_timeout
+        while self._ready() and time.monotonic() < give_up:
+            command = self.network.receive_command(timeout=0.1)
+            if command is None:
+                continue
+            if command.frame_id in (0, frame_id):
+                return command
+            logger.info(f"Ignoring an answer to picture {command.frame_id}")
+        return None
+
+    def _make_move(self, command: MotorCommand) -> None:
+        """Run one move to its end, letting manual commands and stops through."""
+        logger.info(f"Command: {command}")
+        self.motors.move(command)
+        while self.motors.busy and self._ready():
+            newer = self.network.receive_command(timeout=0.02)
+            if newer is None:
+                continue
+            if newer.is_stop or newer.frame_id == 0:
+                logger.info(f"Command: {newer}")
+                self.motors.move(newer)
+            else:
+                logger.info(f"Ignoring an extra answer to picture {newer.frame_id}")
+        self.motors.stop("lost the server" if self.running else "shutting down")
+        if self._ready():
+            time.sleep(config.settle_time)
+
+    def _stay_locked(self) -> None:
+        """Leave the server and wait for a person to restart the program."""
+        self.network.disconnect()
+        while self.running:
+            logger.error(f"CAR LOCKED: {self.motors.fault}. Check the car, then stop this program "
+                         f"(Ctrl-C) and start it again.")
+            remind_at = time.monotonic() + 10
+            while self.running and time.monotonic() < remind_at:
+                time.sleep(0.1)
+
+    # ---- tests ----
+
+    def test_motors(self, ask: Callable[[str], str] = input, seconds: float = 1.0) -> bool:
+        """Run each direction briefly. The sensors are ignored, so the wheels must be off the floor."""
+        if ask("Both wheels off the floor, e-stop in reach? Type 'up' to go: ").strip().lower() != "up":
+            logger.info("Not started")
+            return False
+        self.motors.guard = lambda left, right: None
+        try:
+            for name, make in (("Forward", MotorCommand.forward), ("Backward", MotorCommand.backward),
+                               ("Rotate left", MotorCommand.rotate_left), ("Rotate right", MotorCommand.rotate_right)):
+                logger.info(f"Testing: {name}")
+                if not self.motors.move(make(150, round(seconds * 1000))):
+                    return False
+                while self.motors.busy:
+                    time.sleep(0.02)
+                if self.motors.fault:
+                    return False
+                time.sleep(0.5)
+        finally:
+            self.motors.guard = self.why_blocked
+        logger.info("Motor test complete")
+        return True
 
 
 def main():
@@ -267,7 +216,7 @@ def main():
     parser.add_argument(
         '--simulate',
         action='store_true',
-        help='Run in simulation mode (no GPIO/camera)'
+        help='Run with simulated motors, sensors and camera'
     )
 
     parser.add_argument(
@@ -287,7 +236,7 @@ def main():
     parser.add_argument(
         '--test-motors',
         action='store_true',
-        help='Run motor test sequence and exit'
+        help='Run each motor direction with the wheels off the floor, and exit'
     )
 
     parser.add_argument(
@@ -299,7 +248,7 @@ def main():
     parser.add_argument(
         '--test-sensors',
         action='store_true',
-        help='Test ultrasonic sensors and exit'
+        help='Show the distance sensors and exit. For the guided check: python3 -m pi.ultrasonic_sensors --check'
     )
 
     args = parser.parse_args()
@@ -308,53 +257,36 @@ def main():
     config.server_port = args.port
 
     car = CarHardware(simulate=args.simulate)
-
-    def signal_handler(sig, frame):
-        logger.info("Received shutdown signal")
-        car.running = False
-        car.cleanup()
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGTERM, signal_handler)
+    if not (args.test_camera or args.test_sensors):  # those don't use the motors
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # SIGHUP: the SSH session dropped
+            signal.signal(sig, lambda *_: car.shut_down())
 
     try:
-        car.setup()
-
         if args.test_motors:
-            logger.info("Running motor test...")
-            car.motors.test_motors()
-            logger.info("Motor test complete")
-            return
+            car.motors.setup()
+            sys.exit(0 if car.test_motors() else 1)
 
         if args.test_camera:
-            logger.info("Testing camera capture...")
+            car.camera.setup()
             for i in range(10):
                 frame = car.camera.capture_frame()
-                if frame:
-                    logger.info(f"Captured frame {i+1}: {len(frame)} bytes")
+                logger.info(f"Picture {i + 1}: {f'{len(frame)} bytes' if frame else 'FAILED'}")
                 time.sleep(0.5)
-            logger.info("Camera test complete")
             return
 
         if args.test_sensors:
-            logger.info("Testing ultrasonic sensors...")
-            for i in range(10):
-                for key in ['FL', 'FR', 'RL', 'RR']:
-                    reading = car.sensors.read_sensor(key)
-                    if reading and reading.valid:
-                        logger.info(f"  {key}: {reading.distance_cm:.1f} cm")
-                    else:
-                        logger.info(f"  {key}: no reading")
-                logger.info(f"--- Reading {i+1}/10 ---")
-                time.sleep(1.0)
-            logger.info("Sensor test complete")
+            car.sensors.setup()
+            show_readings(car.sensors)
             return
 
+        car.setup()
         car.run()
 
+    except KeyboardInterrupt:
+        pass
     except Exception as e:
-        logger.error(f"Fatal error: {e}", exc_info=True)
+        logger.error(f"Fatal error: {e}")
+        logger.debug("Details", exc_info=True)
         sys.exit(1)
     finally:
         car.cleanup()

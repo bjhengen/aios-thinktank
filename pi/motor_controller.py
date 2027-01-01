@@ -74,7 +74,7 @@ class MotorController:
             open_port: returns the port to use, for tests
             now: clock to use, for tests
         """
-        self._guard = guard
+        self.guard = guard
         self._open_port = open_port or (SimulatedPort if simulate else open_roboclaw_port)
         self._now = now
         self._port = self._rc = self._thread = None
@@ -220,7 +220,7 @@ class MotorController:
 
     def _drive(self, move: Move) -> float:
         try:
-            blocked = self._guard(move.left, move.right)
+            blocked = self.guard(move.left, move.right)
         except Exception as e:
             raise MotorFault(f"the sensor check failed: {e!r}") from e
         if blocked:
