@@ -89,8 +89,7 @@ class MotorController:
         self.closing = False
 
         # Used only by the motor thread
-        self._watch: Optional[WheelWatch] = None
-        self._watched_move: Optional[Move] = None
+        self._watch: Optional[WheelWatch] = None  # kept until the car parks
         self._warnings = 0
 
     # ---- starting and finishing ----
@@ -231,11 +230,8 @@ class MotorController:
                     self._move = None
             return 0
 
-        if self._watched_move is not move:
-            now = self._now()
-            rolling = self._watch.speeds(now) if self._watch else (0, 0)
-            self._watch = WheelWatch((move.left, move.right), self._rc.counts(), now, rolling)
-            self._watched_move = move
+        if self._watch is None:
+            self._watch = WheelWatch(self._rc.counts(), self._now())
 
         if self._move is not move or self.closing:
             return 0
@@ -244,7 +240,7 @@ class MotorController:
             return 0  # stopped while that was being sent, so go and stop
 
         self._check_status()
-        problem = self._watch.problem(self._rc.counts(), self._now())
+        problem = self._watch.problem((move.left, move.right), self._rc.counts(), self._now())
         if problem:
             hint = self._warning_text(self._warnings)
             raise MotorFault(problem + (f" (the RoboClaw also says: {hint})" if hint else ""))
@@ -252,6 +248,7 @@ class MotorController:
 
     def _park(self) -> float:
         self._rc.drive_power(0, 0)  # doesn't depend on the encoders
+        self._watch = None
         with self._changed:
             if self._move is None:
                 self._parked = True

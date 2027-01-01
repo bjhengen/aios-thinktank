@@ -7,15 +7,20 @@ import pytest
 from pi.wheel_watch import WheelWatch
 
 
-def drive(targets, speed_at, seconds=2.0, step=0.05, rolling=(0, 0)):
-    """Feed a watch with wheels that follow speed_at(t). Returns (problem, when)."""
+def drive(targets, speed_at, seconds=2.0, step=0.05):
+    """
+    Feed a watch with wheels that follow speed_at(t). Returns (problem, when).
+
+    targets is a (left, right) pair, or a function of time that gives one.
+    """
+    targets_at = targets if callable(targets) else lambda t: targets
     counts, t = [1000.0, 4294967000.0], 0.0
-    watch = WheelWatch(targets, tuple(map(int, counts)), t, rolling)
+    watch = WheelWatch(tuple(map(int, counts)), t)
     while t < seconds:
         for _ in range(10):
             t += step / 10
             counts = [(c + v * step / 10) % 2 ** 32 for c, v in zip(counts, speed_at(t))]
-        problem = watch.problem(tuple(map(int, counts)), t)
+        problem = watch.problem(targets_at(t), tuple(map(int, counts)), t)
         if problem:
             return problem, t
     return None, t
@@ -68,17 +73,33 @@ def test_very_slow_speeds_get_longer_to_show_progress():
     assert drive((300, 300), stuck_then_moving)[0] is None
 
 
-@pytest.mark.parametrize("new", [(-2800, -2800), (400, 400)])
+@pytest.mark.parametrize("new", [(-2800, -2800), (400, 400), (0, 2000)])
 def test_a_wheel_still_rolling_from_the_last_move_gets_time_to_change(new):
-    def slowing(t):
-        share = min(1, t / 0.25)
+    """The first move runs for a second, then a new one replaces it."""
+    def wheels(t):
+        share = min(1, max(0, t - 1) / 0.25)
         return [2800 + (v - 2800) * share for v in new]
-    assert drive(new, slowing, rolling=(2800, 2800))[0] is None
+    assert drive(lambda t: (2800, 2800) if t < 1 else new, wheels, seconds=3)[0] is None
 
 
-def test_speeds_reports_the_recent_rate_and_forgets_old_ones():
-    watch = WheelWatch((2000, 2000), (0, 0), 0.0)
-    watch.problem((200, 190), 0.1)
-    left, right = watch.speeds(0.1)
-    assert (round(left), round(right)) == (2000, 1900)
-    assert watch.speeds(1.0) == (0, 0)
+def changing_every(seconds, *targets):
+    return lambda t: targets[int(t / seconds) % len(targets)]
+
+
+@pytest.mark.parametrize("targets", [
+    [(2400, 2400), (2300, 2300)],
+    [(2400, 2400), (-2400, -2400)],
+    [(2400, 2400), (0, 2400)],
+])
+def test_a_stream_of_new_moves_does_not_hide_a_wheel_with_no_counts(targets):
+    follow = changing_every(0.15, *targets)
+    problem, when = drive(follow, lambda t: (follow(t)[0], 0))
+    assert problem and "right" in problem
+    assert when < 0.6
+
+
+def test_a_runaway_cannot_raise_its_own_limit_through_new_moves():
+    problem, when = drive(changing_every(0.15, (2400, 2400), (2300, 2300)),
+                          lambda t: (2400, 2400 + 6000 * t))
+    assert problem and "right" in problem and "too fast" in problem
+    assert when < 0.6

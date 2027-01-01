@@ -331,6 +331,16 @@ def test_missing_encoder_counts_stop_and_lock_the_car(wheel):
     assert_locked(r, ("left", "right")[wheel])
 
 
+@pytest.mark.parametrize("every", [0.05, 0.1, 0.2])
+def test_new_commands_in_quick_succession_do_not_hide_missing_counts(every):
+    r = Rig().connect()
+    r.port.encoder_wires[1] = 0
+    for i in range(round(0.8 / every)):
+        r.motors.move(MotorCommand.forward(200 + i % 2, 2000))
+        r.run(every)
+    assert_locked(r, "right")
+
+
 def test_a_runaway_stops_and_locks_the_car():
     r = Rig().connect()
     r.port.encoder_wires[1] = -1  # power keeps rising because the count goes the wrong way
