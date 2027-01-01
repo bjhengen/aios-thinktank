@@ -382,6 +382,34 @@ def test_the_newest_connection_is_the_one_in_use():
         server.stop()
 
 
+def test_something_that_only_connects_does_not_take_over_from_the_car(manual):
+    """A network scanner, for example, or an old car that is about to be turned away."""
+    controller, type_line = manual
+    server = controller.network_server
+    port = server.server_socket.getsockname()[1]
+    car = FakeCar(port)
+    car.send_picture(1)
+    assert wait_for(lambda: getattr(server.get_active_connection(), "ready", False))
+    stranger = FakeCar(port)
+    assert wait_for(lambda: len(server.connections) == 2)
+    type_line("forward 150")
+    assert car.command().left_speed == 150
+    type_line("stop")
+    assert car.command().is_stop
+    stranger.sock.close()
+
+
+def test_a_typed_stop_reaches_every_car(manual):
+    controller, type_line = manual
+    server = controller.network_server
+    cars = [FakeCar(server.server_socket.getsockname()[1]) for _ in range(2)]
+    for car in cars:
+        car.send_picture(1)
+    assert wait_for(lambda: len(server.connections) == 2 and all(c.ready for c in server.connections))
+    type_line("stop")
+    assert all(car.command().is_stop for car in cars)
+
+
 def test_both_ends_give_up_on_a_link_that_has_gone_quiet():
     """Otherwise a command held up by the Wi-Fi moves the car when the link comes back."""
     from pi.network_client import NetworkClient
@@ -447,6 +475,9 @@ def test_stopping_the_server_stops_the_car_at_once(mode, sig, tmp_path):
             server.stdin.write("forward 200\n")
             server.stdin.flush()
         assert not car.command(timeout=3).is_stop
+        # Python can sit on a signal that lands just before it starts waiting for
+        # a typed line, so give it the time any person would.
+        time.sleep(0.3)
         server.send_signal(sig)
         stop = car.command(timeout=0.5)
         assert stop and stop.is_stop

@@ -371,9 +371,7 @@ class ServerController:
             logger.info("AI control interrupted by user")
         finally:
             # Send final stop command
-            conn = self.network_server.get_active_connection()
-            if conn:
-                conn.send_command(MotorCommand.stop(), NOT_AN_ANSWER)
+            if self.network_server.broadcast_command(MotorCommand.stop()):
                 logger.info("Sent final stop command")
 
     def run_manual_control(self) -> None:
@@ -402,6 +400,10 @@ class ServerController:
                         print("Invalid command. Try: forward 200, stop, left 150, etc.")
                         continue
 
+                    if command.is_stop and self.network_server.broadcast_command(command):
+                        print(f"Sent: {command}")  # to every car, in case there are two
+                        continue
+
                     conn = self.network_server.get_active_connection()
                     if not conn or not conn.ready:
                         print("No car is connected, so that was ignored")
@@ -420,9 +422,7 @@ class ServerController:
             logger.info("Manual control interrupted by user")
         finally:
             # Send final stop command
-            conn = self.network_server.get_active_connection()
-            if conn:
-                conn.send_command(MotorCommand.stop(), NOT_AN_ANSWER)
+            if self.network_server.broadcast_command(MotorCommand.stop()):
                 logger.info("Sent final stop command")
 
     def run_goto(self, target: str) -> None:
@@ -504,9 +504,7 @@ class ServerController:
         except KeyboardInterrupt:
             logger.info("Navigation interrupted")
         finally:
-            conn = self.network_server.get_active_connection()
-            if conn:
-                conn.send_command(MotorCommand.stop(), NOT_AN_ANSWER)
+            self.network_server.broadcast_command(MotorCommand.stop())
 
 
     def run_review_map(self) -> None:

@@ -307,6 +307,9 @@ class NetworkServer:
         """
         Get the newest active car connection. An older one may be a car that lost power.
 
+        One that has sent a picture comes before one that hasn't, because anything
+        can connect to the port without being a car.
+
         Returns:
             CarConnection instance, or None if no active connections
         """
@@ -314,9 +317,8 @@ class NetworkServer:
             # Remove dead connections
             self.connections = [c for c in self.connections if c.is_alive()]
 
-            if self.connections:
-                return self.connections[-1]
-            return None
+            ready = [c for c in self.connections if c.ready]
+            return (ready or self.connections or [None])[-1]
 
     def broadcast_command(self, command: MotorCommand) -> int:
         """
@@ -331,6 +333,6 @@ class NetworkServer:
         count = 0
         with self.lock:
             for conn in self.connections:
-                if conn.send_command(command, NOT_AN_ANSWER):
+                if conn.ready and conn.send_command(command, NOT_AN_ANSWER):
                     count += 1
         return count
