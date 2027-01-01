@@ -12,6 +12,10 @@ from typing import List, Optional, Tuple
 from dataclasses import dataclass, field
 from collections import deque
 
+from shared.drive_config import (
+    MAX_MOVE_MS, STOP_DISTANCE_CM, TURN_STOP_DISTANCE_CM, speed_to_counts, turn_ms, COUNTS_PER_METER
+)
+from shared.obstacles import watched
 from shared.protocol import MotorCommand, Direction, SensorData
 from shared.utils import setup_logging
 
@@ -118,14 +122,12 @@ class CommandGenerator:
         logger.info("CommandGenerator initialized")
 
     # Safety limits enforced in code (not prompt-dependent)
-    MAX_ROTATION_SPEED = 220   # Cap rotation speed (needs torque for front-heavy chassis)
-    MAX_FORWARD_SPEED = 235    # Cap forward speed (carpet max)
-    MAX_DURATION_MS = 2000     # Cap duration so car re-evaluates frequently
-    TILE_SPEED = 190
-    CARPET_SPEED = 235
-    MIN_MOVE_SPEED = 200       # Floor: below this the front-heavy chassis stalls from a
-                               # dead stop (motors buzz, no motion) — esp. hard floor / low battery
-    CARPET_KEYWORDS = ["carpet", "rug", "shag", "plush"]
+    # What these speeds mean in meters per second is set in shared/drive_config.py.
+    # The motor controller holds its speed on carpet and at low speeds, so there
+    # is no carpet boost and no minimum.
+    MAX_ROTATION_SPEED = 220
+    MAX_FORWARD_SPEED = 235
+    MAX_DURATION_MS = MAX_MOVE_MS  # the car ends every move here anyway
 
     # Boredom detector
     BOREDOM_WINDOW = 20                # ~1 min at ~3s/frame
@@ -133,7 +135,7 @@ class CommandGenerator:
     SENSOR_DELTA_THRESHOLD = 30        # total |FL+FR avg| change in cm over window
     BOREDOM_COOLDOWN_FRAMES = 10       # suppression after a commit completes
     BOREDOM_COMMIT_FORWARD_MS = 2000
-    EMERGENCY_STOP_CM = 15             # front sensor threshold for absolute STOP
+    EMERGENCY_STOP_CM = STOP_DISTANCE_CM  # the car itself won't go forward closer than this
 
     def _is_rotation(self, command: MotorCommand) -> bool:
         """Check if a command is a rotation (opposite directions)."""
@@ -141,37 +143,13 @@ class CommandGenerator:
                 command.left_dir != Direction.STOP and
                 command.right_dir != Direction.STOP)
 
-    def _is_on_carpet(self) -> bool:
-        """Check if the last observation mentions carpet."""
-        obs = self.state.last_observation.lower()
-        return any(kw in obs for kw in self.CARPET_KEYWORDS)
-
     def _sanitize_command(self, command: MotorCommand) -> MotorCommand:
         """Enforce speed and duration limits on AI-generated commands."""
         is_rotation = self._is_rotation(command)
         speed_cap = self.MAX_ROTATION_SPEED if is_rotation else self.MAX_FORWARD_SPEED
         left_speed = min(command.left_speed, speed_cap)
         right_speed = min(command.right_speed, speed_cap)
-        duration_ms = min(command.duration_ms, self.MAX_DURATION_MS) if command.duration_ms > 0 else 0
-
-        # Boost speed on carpet (AI often forgets)
-        if not is_rotation and self._is_on_carpet():
-            min_speed = self.CARPET_SPEED
-            if left_speed > 0 and left_speed < min_speed:
-                left_speed = min_speed
-            if right_speed > 0 and right_speed < min_speed:
-                right_speed = min_speed
-            logger.debug(f"Carpet boost applied: {left_speed},{right_speed}")
-
-        # Minimum-move floor: any non-zero wheel must clear the stall-torque
-        # threshold, or the motor buzzes without moving (observed live near a
-        # plant at speed 150 — front-heavy chassis, hard floor, battery sag).
-        # Applies to rotation and straight alike; MIN_MOVE_SPEED is below both
-        # caps so this never fights the cap or the carpet boost.
-        if left_speed > 0:
-            left_speed = max(left_speed, self.MIN_MOVE_SPEED)
-        if right_speed > 0:
-            right_speed = max(right_speed, self.MIN_MOVE_SPEED)
+        duration_ms = min(command.duration_ms, self.MAX_DURATION_MS)
 
         if left_speed != command.left_speed or right_speed != command.right_speed:
             logger.debug(f"Speed adjusted: {command.left_speed},{command.right_speed} → {left_speed},{right_speed}")
@@ -194,13 +172,25 @@ class CommandGenerator:
         logger.warning(f"Blind for {self.state.blind_frames} frames - backing up!")
         return MotorCommand.backward(self.BACKUP_SPEED, self.BACKUP_DURATION_MS)
 
-    def _rotate_toward(self, direction: str) -> MotorCommand:
-        """Build an in-place ~90-degree rotation in the given direction, using the
-        per-direction durations tuned for the front-heavy chassis (left rotates
-        faster than right, so it needs less time for the same angle)."""
+    def _car_would_refuse(self, left: int, right: int,
+                          sensor_data: Optional[SensorData]) -> bool:
+        """True if something is too close for the car to move this way (signed wheel directions)."""
+        d = sensor_data.to_dict() if sensor_data else {}
+        return any(d.get(key) is not None and d[key] < closest
+                   for key, closest in watched(left, right).items())
+
+    def _rotate_toward(self, direction: str,
+                       sensor_data: Optional[SensorData] = None) -> MotorCommand:
+        """Build an in-place ~90-degree rotation in the given direction. If something
+        is too close for the car to turn, back up instead, so an escape can't get
+        stuck asking for a turn the car keeps refusing."""
+        if self._car_would_refuse(-1, 1, sensor_data) and not self._car_would_refuse(-1, -1, sensor_data):
+            logger.warning("Too close to turn, so backing up first")
+            return MotorCommand.backward(self.BACKUP_SPEED, self.BACKUP_DURATION_MS)
+        quarter_turn = turn_ms(90, self.MAX_ROTATION_SPEED)
         if direction == 'left':
-            return MotorCommand.rotate_left(self.MAX_ROTATION_SPEED, 1050)
-        return MotorCommand.rotate_right(self.MAX_ROTATION_SPEED, 1800)
+            return MotorCommand.rotate_left(self.MAX_ROTATION_SPEED, quarter_turn)
+        return MotorCommand.rotate_right(self.MAX_ROTATION_SPEED, quarter_turn)
 
     def _get_turn_command(self, sensor_data: Optional[SensorData] = None) -> MotorCommand:
         """Turn after backing up, steering toward the more open FRONT side so we
@@ -215,7 +205,7 @@ class CommandGenerator:
         d = sensor_data.to_dict() if sensor_data else {}
         logger.warning(f"Turning to find new path: rotate {direction} "
                        f"(FL={d.get('fl')}cm FR={d.get('fr')}cm)")
-        return self._rotate_toward(direction)
+        return self._rotate_toward(direction, sensor_data)
 
     def check_and_override_if_blind(self, parsed: ParsedResponse,
                                      sensor_data: Optional[SensorData] = None) -> ParsedResponse:
@@ -253,22 +243,23 @@ class CommandGenerator:
         return parsed
 
     def _front_blocked(self, sensor_data: SensorData) -> bool:
-        """True if either front sensor reads below STUCK_FRONT_CM."""
+        """True if any front sensor reads below STUCK_FRONT_CM."""
         if sensor_data is None:
             return False
         d = sensor_data.to_dict()
         return any(v is not None and v < self.STUCK_FRONT_CM
-                   for v in (d.get('fl'), d.get('fr')))
+                   for v in (d.get('fc'), d.get('fl'), d.get('fr')))
 
     def _more_open_front_dir(self, sensor_data: Optional[SensorData]) -> Optional[str]:
         """Direction to rotate toward the more open FRONT side (away from the
-        obstacle). Returns 'left' if the front-left has clearly more clearance,
-        'right' if the front-right does, or None when the two sides are within
+        obstacle). Each side counts the nearer of its front corner and side
+        sensors. Returns 'left' if the left has clearly more clearance,
+        'right' if the right does, or None when the two sides are within
         FRONT_DIR_MARGIN_CM of each other (or both unread) — in which case the
         caller should fall back to another heuristic."""
         d = sensor_data.to_dict() if sensor_data else {}
-        fl = d.get('fl')
-        fr = d.get('fr')
+        fl = min((d[k] for k in ('fl', 'sl') if d.get(k) is not None), default=None)
+        fr = min((d[k] for k in ('fr', 'sr') if d.get(k) is not None), default=None)
         if fl is None and fr is None:
             return None
         fl_v = fl if fl is not None else 999.0
@@ -339,7 +330,7 @@ class CommandGenerator:
                     direction = 'left' if prev == 'right' else 'right'
                 else:
                     direction = self._pick_escape_dir(sensor_data)
-            parsed.command = self._rotate_toward(direction)
+            parsed.command = self._rotate_toward(direction, sensor_data)
             parsed.reasoning = (f"REFLEX: stuck_streak={self.state.stuck_streak}, "
                                 f"forcing rotate-{direction}")
             logger.warning(
@@ -368,7 +359,7 @@ class CommandGenerator:
         if self.state.rotate_streak >= self.ROTATE_LOOP_TRIGGER:
             # Break the circle by rotating the other way
             opposite = 'left' if rot_dir == 'right' else 'right'
-            parsed.command = self._rotate_toward(opposite)
+            parsed.command = self._rotate_toward(opposite, sensor_data)
             parsed.reasoning = (f"REFLEX: rotate_streak={self.state.rotate_streak} "
                                 f"same-direction, reversing to rotate-{opposite}")
             logger.warning(
@@ -394,13 +385,11 @@ class CommandGenerator:
         return 'right' if rl < rr else 'left'
 
     def _front_avg(self, sensor_data: SensorData) -> float:
-        """Average of FL and FR, treating None as 999 (sensor 'sees nothing')."""
+        """Average of the three front sensors, treating None as 999 (no reading)."""
         if sensor_data is None:
             return 999.0
         d = sensor_data.to_dict()
-        fl = d.get('fl') if d.get('fl') is not None else 999
-        fr = d.get('fr') if d.get('fr') is not None else 999
-        return (fl + fr) / 2.0
+        return sum(d[k] if d.get(k) is not None else 999 for k in ('fc', 'fl', 'fr')) / 3.0
 
     def check_and_override_if_bored(self, parsed: ParsedResponse,
                                      sensor_data: SensorData,
@@ -475,10 +464,7 @@ class CommandGenerator:
 
         if bs.commit_state == 'rotate':
             direction = bs.commit_direction or 'left'
-            if direction == 'left':
-                parsed.command = MotorCommand.rotate_left(self.MAX_ROTATION_SPEED, 1050)
-            else:
-                parsed.command = MotorCommand.rotate_right(self.MAX_ROTATION_SPEED, 1800)
+            parsed.command = self._rotate_toward(direction, sensor_data)
             parsed.reasoning = f"BOREDOM COMMIT 1/2: rotate-{direction} {self.MAX_ROTATION_SPEED}"
             logger.warning(parsed.reasoning)
             bs.commit_state = 'forward'
@@ -486,9 +472,9 @@ class CommandGenerator:
             return parsed
 
         if bs.commit_state == 'forward':
-            parsed.command = MotorCommand.forward(self.CARPET_SPEED,
+            parsed.command = MotorCommand.forward(self.MAX_FORWARD_SPEED,
                                                    self.BOREDOM_COMMIT_FORWARD_MS)
-            parsed.reasoning = (f"BOREDOM COMMIT 2/2: forward {self.CARPET_SPEED} "
+            parsed.reasoning = (f"BOREDOM COMMIT 2/2: forward {self.MAX_FORWARD_SPEED} "
                                 f"{self.BOREDOM_COMMIT_FORWARD_MS}ms")
             logger.warning(parsed.reasoning)
             bs.commit_state = None
@@ -516,14 +502,19 @@ class CommandGenerator:
             'fr': 'Front-Right',
             'rl': 'Rear-Left',
             'rr': 'Rear-Right',
+            'sl': 'Left-Side',
+            'sr': 'Right-Side',
         }
 
         lines = ["\nSENSOR DATA (ultrasonic distances):"]
         for key, label in labels.items():
-            cm = distances[key]
+            cm = distances.get(key)
             if cm is None:
                 lines.append(f"  {label}: no reading")
-            elif cm < 20:
+            elif key in ('sl', 'sr'):  # a wall alongside is normal
+                close = "  ** too close to turn **" if cm < TURN_STOP_DISTANCE_CM else ""
+                lines.append(f"  {label}: {cm} cm{close}")
+            elif cm < STOP_DISTANCE_CM:
                 lines.append(f"  {label}: {cm} cm  *** STOP — OBSTACLE IMMINENT ***")
             elif cm < 35:
                 lines.append(f"  {label}: {cm} cm  ** SLOW DOWN — obstacle close **")
@@ -531,7 +522,11 @@ class CommandGenerator:
                 lines.append(f"  {label}: {cm} cm  (caution)")
             else:
                 lines.append(f"  {label}: {cm} cm")
-        lines.append("NOTE: Sensors detect obstacles the camera may miss (e.g. table legs, low furniture). STOP and TURN when any sensor reads under 25cm.")
+        lines.append("NOTE: Sensors detect obstacles the camera may miss (e.g. table legs, low furniture). "
+                     "TURN or BACK UP when a front sensor reads under 25cm.")
+        lines.append(f"The car refuses to drive toward anything closer than {STOP_DISTANCE_CM:.0f} cm, to turn "
+                     f"with anything closer than {TURN_STOP_DISTANCE_CM:.0f} cm, or to move toward a sensor "
+                     f"with no reading.")
         return '\n'.join(lines)
 
     def build_prompt(self, goal: str, include_examples: bool = True,
@@ -548,7 +543,7 @@ class CommandGenerator:
         Returns:
             Formatted prompt string
         """
-        prompt = f"""You are controlling a robot car with mecanum wheels via camera vision.
+        prompt = f"""You are controlling a small robot car via camera vision. It has two driven wheels and turns in place.
 
 CURRENT GOAL: {goal}
 
@@ -564,11 +559,13 @@ REASONING: <brief explanation connecting your observation to your command choice
 MOTOR CONTROL:
 - left_speed, right_speed: 0-255 (0=stop, 255=max)
 - left_dir, right_dir: 0=backward, 1=forward, 2=stop
-- duration_ms: milliseconds to run (0=continuous until next command)
+- duration_ms: milliseconds to run (at most {self.MAX_DURATION_MS}). The car then stops and sends you a new picture
 """
 
         if include_examples:
-            prompt += """
+            quarter_turn = turn_ms(90, self.MAX_ROTATION_SPEED)
+            cm_per_second = speed_to_counts(190) / COUNTS_PER_METER * 100
+            prompt += f"""
 EXAMPLE OUTPUT:
 OBSERVATION: Hardwood floor ahead, clear path for about 2 meters, doorway visible on the left, wall on the right
 ASSESSMENT: Path is clear straight ahead, doorway on left might lead to kitchen, no immediate obstacles
@@ -576,20 +573,18 @@ COMMAND: 190,190,1,1,2000
 REASONING: Moving forward on hard floor to approach the doorway for a better view
 
 COMMAND REFERENCE:
-- Forward (tile): 190,190,1,1,<duration>
-- Forward (carpet): 235,235,1,1,<duration>
+- Forward: 190,190,1,1,<duration>
 - Backward: 190,190,0,0,<duration>
-- Rotate left 90°: 220,220,0,1,1050
-- Rotate right 90°: 220,220,1,0,1800
+- Rotate left 90°: {self.MAX_ROTATION_SPEED},{self.MAX_ROTATION_SPEED},0,1,{quarter_turn}
+- Rotate right 90°: {self.MAX_ROTATION_SPEED},{self.MAX_ROTATION_SPEED},1,0,{quarter_turn}
 - Stop to look: 0,0,2,2,0
 - Curve left: 150,200,1,1,<duration>
 - Curve right: 200,150,1,1,<duration>
 
 CALIBRATION:
-- Turns need power ~220 to reliably rotate
-- LEFT turns are faster than right (1050ms vs 1800ms for 90°)
+- Left and right turns take the same time. Halve the duration to turn 45°
+- Speed 190 covers about {cm_per_second:.0f} cm per second, on carpet and on tile
 - Use 1000-2000ms duration for most moves
-- Carpet needs more power (235) than tile (190)
 """
 
         # Add sensor data if available

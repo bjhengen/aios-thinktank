@@ -24,7 +24,7 @@ from pi.ultrasonic_sensors import UltrasonicSensors, show_readings
 from pi.network_client import NetworkClient
 from pi.config import config
 from shared.obstacles import NAMES, watched
-from shared.protocol import MotorCommand, SensorData
+from shared.protocol import NOT_AN_ANSWER, MotorCommand, SensorData
 from shared.utils import setup_logging
 
 
@@ -138,7 +138,7 @@ class CarHardware:
         picture = self.camera.capture_frame()
         if picture is None:
             return None
-        self._frame_id = self._frame_id % 65535 + 1  # 1 to 65535; 0 means "not an answer"
+        self._frame_id = self._frame_id % 65535 + 1  # 1 to 65535, never NOT_AN_ANSWER
         distances = SensorData(**self.sensors.header_values(), frame_id=self._frame_id)
         logger.info(f"Picture {self._frame_id}, distances {distances.to_dict()}")
         return self._frame_id if self.network.send_frame(picture, sensor_data=distances) else None
@@ -150,7 +150,7 @@ class CarHardware:
             command = self.network.receive_command(timeout=0.1)
             if command is None:
                 continue
-            if command.frame_id in (0, frame_id):
+            if command.frame_id in (NOT_AN_ANSWER, frame_id):
                 return command
             logger.info(f"Ignoring an answer to picture {command.frame_id}")
         return None
@@ -163,7 +163,7 @@ class CarHardware:
             newer = self.network.receive_command(timeout=0.02)
             if newer is None:
                 continue
-            if newer.is_stop or newer.frame_id == 0:
+            if newer.is_stop or newer.frame_id == NOT_AN_ANSWER:
                 logger.info(f"Command: {newer}")
                 self.motors.move(newer)
             else:

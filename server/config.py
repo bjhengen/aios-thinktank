@@ -39,8 +39,12 @@ class ServerConfig:
     debug_frame_dir: str = "./debug_frames"
 
     # Mapping settings
-    map_file: str = "./map_data.json"
+    # A new map for the two-wheel car. map_data.json belongs to the old one.
+    map_file: str = "./map_data.newcar.json"
     enable_mapping: bool = True
+    # Off: "go to" replays recorded moves without looking, and it doesn't
+    # answer the car's pictures one at a time. It needs both before coming back.
+    enable_goto: bool = False
 
     def __post_init__(self):
         """Validate configuration after initialization."""

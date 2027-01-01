@@ -21,6 +21,7 @@ class Direction(IntEnum):
 COMMAND_MAGIC = b'C\x02'  # 'C' + version 2
 COMMAND_FORMAT = '>2sBBBBHH'
 COMMAND_SIZE = struct.calcsize(COMMAND_FORMAT)
+NOT_AN_ANSWER = 0  # frame_id of a command that doesn't answer a picture, which the car acts on at once
 
 
 @dataclass
@@ -35,14 +36,14 @@ class MotorCommand:
         right_dir: Right side direction (Direction enum)
         duration_ms: Duration in milliseconds (0 = run until next command).
             The Pi ends every move at MAX_MOVE_MS either way.
-        frame_id: The picture this command answers (0 = not an answer to a picture)
+        frame_id: The picture this command answers, or NOT_AN_ANSWER
     """
     left_speed: int
     right_speed: int
     left_dir: Direction
     right_dir: Direction
     duration_ms: int = 0  # 0 means run until next command
-    frame_id: int = 0
+    frame_id: int = NOT_AN_ANSWER
 
     def validate(self) -> None:
         """Validate command values are in acceptable ranges."""

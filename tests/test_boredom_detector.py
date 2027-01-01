@@ -179,7 +179,7 @@ def test_commit_frame2_is_forward():
     cmd = result.command
     assert cmd.left_dir == Direction.FORWARD
     assert cmd.right_dir == Direction.FORWARD
-    assert cmd.left_speed == CommandGenerator.CARPET_SPEED
+    assert cmd.left_speed == CommandGenerator.MAX_FORWARD_SPEED
     assert cmd.duration_ms == CommandGenerator.BOREDOM_COMMIT_FORWARD_MS
     assert cg.boredom_state.commit_state is None
     # Cooldown engaged

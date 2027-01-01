@@ -22,11 +22,14 @@ from server.command_generator import CommandGenerator, SimpleCommandParser, is_v
 from server.map_manager import MapManager
 from server.training_logger import TrainingLogger
 from server.config import config
-from shared.protocol import MotorCommand, Direction
+from shared.drive_config import MAX_MOVE_MS
+from shared.protocol import NOT_AN_ANSWER, MotorCommand, Direction
 from shared.utils import setup_logging
 
 
 logger = setup_logging(__name__)
+
+GOTO_OFF = "Go to is turned off for now. It replays recorded moves without looking where it's going."
 
 
 class ServerController:
@@ -137,6 +140,7 @@ class ServerController:
                     continue
 
                 sensor_data, frame_data = result
+                answered = False  # the car waits for exactly one answer to each picture
                 frame_count += 1
                 logger.info(f"Processing frame {frame_count} ({len(frame_data)} bytes)")
 
@@ -242,7 +246,7 @@ class ServerController:
                         if parsed.command is not before_stuck:
                             overrides_applied.append("stuck_escape")
 
-                    # 4. Sanitize (caps speed/duration, applies carpet boost).
+                    # 4. Sanitize (caps speed/duration).
                     # Now the canonical sanitize point — removed from
                     # parse_response in Step 3 to avoid double application.
                     if parsed.command:
@@ -333,7 +337,8 @@ class ServerController:
                                 logger.info(f"Location: {current_location}")
 
                     # Send command to car
-                    if conn.send_command(parsed.command):
+                    answered = conn.send_command(parsed.command, sensor_data.frame_id)
+                    if answered:
                         self.command_generator.update_state(parsed)
                         # Record breadcrumb for map traversal
                         if self.map_manager and parsed.command:
@@ -350,8 +355,8 @@ class ServerController:
                 except Exception as e:
                     logger.error(f"Error processing frame: {e}")
                     # Send stop command on error
-                    if config.emergency_stop_on_error:
-                        conn.send_command(MotorCommand.stop())
+                    if config.emergency_stop_on_error and not answered:
+                        conn.send_command(MotorCommand.stop(), sensor_data.frame_id)
 
                 # Rate limiting
                 elapsed = time.time() - start_time
@@ -366,7 +371,7 @@ class ServerController:
             # Send final stop command
             conn = self.network_server.get_active_connection()
             if conn:
-                conn.send_command(MotorCommand.stop())
+                conn.send_command(MotorCommand.stop(), NOT_AN_ANSWER)
                 logger.info("Sent final stop command")
 
     def run_manual_control(self) -> None:
@@ -376,8 +381,9 @@ class ServerController:
         Accepts commands from stdin and sends them to the car.
         """
         logger.info("Starting manual control mode")
-        logger.info("Commands: forward [speed], backward [speed], left [speed], right [speed], stop")
-        logger.info("Or use numeric format: left_speed,right_speed,left_dir,right_dir")
+        logger.info("Commands: forward [speed] [ms], backward ..., left ..., right ..., stop")
+        logger.info("Or use numeric format: left_speed,right_speed,left_dir,right_dir,ms")
+        logger.info(f"A new command replaces the current move. Every move ends after {MAX_MOVE_MS} ms at most")
         logger.info("Press Ctrl+C to exit")
 
         try:
@@ -401,7 +407,7 @@ class ServerController:
                         continue
 
                     # Send command
-                    if conn.send_command(command):
+                    if conn.send_command(command, NOT_AN_ANSWER):
                         print(f"Sent: {command}")
                     else:
                         print("Failed to send command")
@@ -415,11 +421,13 @@ class ServerController:
             # Send final stop command
             conn = self.network_server.get_active_connection()
             if conn:
-                conn.send_command(MotorCommand.stop())
+                conn.send_command(MotorCommand.stop(), NOT_AN_ANSWER)
                 logger.info("Sent final stop command")
 
     def run_goto(self, target: str) -> None:
         """Navigate to a named location using the map."""
+        if not config.enable_goto:
+            raise RuntimeError(GOTO_OFF)
         if not self.map_manager:
             logger.error("Mapping not enabled")
             return
@@ -484,7 +492,7 @@ class ServerController:
                         )
                         conn = self.network_server.get_active_connection()
                         if conn:
-                            conn.send_command(command)
+                            conn.send_command(command, NOT_AN_ANSWER)
                         if command.duration_ms > 0:
                             time.sleep(command.duration_ms / 1000.0 + 0.2)
 
@@ -497,7 +505,7 @@ class ServerController:
         finally:
             conn = self.network_server.get_active_connection()
             if conn:
-                conn.send_command(MotorCommand.stop())
+                conn.send_command(MotorCommand.stop(), NOT_AN_ANSWER)
 
 
     def run_review_map(self) -> None:
@@ -601,13 +609,13 @@ def main():
         '--goto',
         type=str,
         default=None,
-        help='Navigate to a named location on the map'
+        help='Navigate to a named location on the map (turned off for now)'
     )
 
     parser.add_argument(
         '--home',
         action='store_true',
-        help='Navigate back to starting location (alias for --goto office)'
+        help='Navigate back to starting location (turned off for now)'
     )
 
     parser.add_argument(
@@ -636,6 +644,8 @@ def main():
     )
 
     args = parser.parse_args()
+    if (args.goto or args.home) and not config.enable_goto:
+        parser.error(GOTO_OFF)
 
     # Update config
     config.port = args.port

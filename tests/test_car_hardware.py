@@ -16,7 +16,7 @@ from pi.car_hardware import CarHardware
 from pi.config import config
 from server.network_server import NetworkServer
 from shared.drive_config import STOP_DISTANCE_CM, TURN_STOP_DISTANCE_CM
-from shared.protocol import MotorCommand
+from shared.protocol import NOT_AN_ANSWER, MotorCommand
 
 REPO = os.path.join(os.path.dirname(__file__), '..')
 CLEAR = dict.fromkeys(('fc', 'fl', 'fr', 'rl', 'rr', 'sl', 'sr'), 100.0)
@@ -54,7 +54,7 @@ class Session:
         result = self.conn.get_frame(timeout=timeout)
         return result[0].frame_id if result else None
 
-    def send(self, command, frame_id=0):
+    def send(self, command, frame_id=NOT_AN_ANSWER):
         assert self.conn.send_command(command, frame_id)
 
     @property

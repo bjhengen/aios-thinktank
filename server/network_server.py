@@ -13,8 +13,8 @@ from typing import Optional, Callable
 from queue import Queue, Empty
 
 from shared.protocol import (
-    FrameProtocol, MotorCommand, SensorData, FRAME_HEADER_SIZE,
-    MAX_FRAME_SIZE, COMMAND_SIZE, DEFAULT_PORT
+    FrameProtocol, MotorCommand, SensorData, FRAME_HEADER_SIZE, SENSOR_MAGIC,
+    MAX_FRAME_SIZE, COMMAND_SIZE, DEFAULT_PORT, NOT_AN_ANSWER
 )
 from shared.utils import setup_logging
 from server.config import config
@@ -43,6 +43,7 @@ class CarConnection:
         self.conn = conn
         self.addr = addr
         self.running = False
+        self.ready = False  # a picture has arrived, so the car runs this version of the program
         self.last_frame_time = time.time()
         self.frame_queue = Queue(maxsize=2)  # Buffer up to 2 frames
         self.receive_thread = None
@@ -87,9 +88,21 @@ class CarConnection:
 
                 # Receive frame data
                 frame_data = self._recv_exact(frame_size)
-                if not frame_data:
+                if frame_data is None:
                     logger.warning("Connection closed while receiving frame")
                     break
+
+                # Check it here, where a bad picture only ends this connection
+                try:
+                    if not frame_data.startswith(SENSOR_MAGIC):
+                        raise ValueError("no header from this version of the car program")
+                    if not FrameProtocol.decode_frame_payload(frame_data)[0].frame_id:
+                        raise ValueError("the picture has no number")
+                except ValueError as e:
+                    logger.error(f"Turning this car away: {e}. To drive the old car, "
+                                 f"use the code tagged old-car.")
+                    break
+                self.ready = True
 
                 # Add to queue (drop oldest if full)
                 try:
@@ -108,6 +121,10 @@ class CarConnection:
             logger.error(f"Error in receive loop: {e}")
         finally:
             self.running = False
+            try:
+                self.conn.close()  # so the car notices
+            except Exception:
+                pass
 
     def _recv_exact(self, n: int) -> Optional[bytes]:
         """
@@ -135,7 +152,7 @@ class CarConnection:
 
     def get_frame(self, timeout: float = 0.1):
         """
-        Get the next frame from the queue.
+        Get the newest frame, dropping any older one still waiting.
 
         Args:
             timeout: Maximum time to wait for a frame
@@ -145,22 +162,27 @@ class CarConnection:
         """
         try:
             raw_payload = self.frame_queue.get(timeout=timeout)
+            while not self.frame_queue.empty():
+                raw_payload = self.frame_queue.get_nowait()
             return FrameProtocol.decode_frame_payload(raw_payload)
         except Empty:
             return None
 
-    def send_command(self, command: MotorCommand, frame_id: int = 0) -> bool:
+    def send_command(self, command: MotorCommand, frame_id: int) -> bool:
         """
         Send a motor command to the car.
 
         Args:
             command: MotorCommand to send
-            frame_id: The picture this answers. 0 means it isn't an answer, and
-                the car acts on it at once (manual mode, or a final stop).
+            frame_id: The picture this answers, or NOT_AN_ANSWER for manual mode
+                and final stops, which the car acts on at once.
 
         Returns:
             True if sent successfully, False otherwise
         """
+        if not self.ready:
+            logger.warning("Not sending a command: the car hasn't sent a picture yet")
+            return False
         try:
             command_bytes = replace(command, frame_id=frame_id).to_bytes()
             self.conn.sendall(command_bytes)
@@ -304,6 +326,6 @@ class NetworkServer:
         count = 0
         with self.lock:
             for conn in self.connections:
-                if conn.send_command(command):
+                if conn.send_command(command, NOT_AN_ANSWER):
                     count += 1
         return count
