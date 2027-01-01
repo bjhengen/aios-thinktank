@@ -8,7 +8,7 @@ The core idea is to test whether AI can control hardware directly with minimal o
 
 1. **AI does all the thinking** - Server handles all intelligence and decision-making
 2. **Pi is a "dumb" proxy** - Minimal code, just hardware interfacing
-3. **Vision-only navigation** - No distance sensors, AI learns from camera
+3. **Vision first** - The AI drives by camera. Seven distance sensors keep the car from hitting what it misses
 4. **Low-latency communication** - Target <200ms end-to-end
 5. **Natural language goals** - Human gives high-level instructions
 

@@ -24,8 +24,9 @@ Do these in order. Each one has to pass before the next.
    Type `forward 200`. Then, each on a new try:
    - hold a hand in front of the front center sensor: the wheels stop
    - press the e-stop: the wheels stop and the car says it is locked
-   - turn off the e-stop with the power switch and type `forward 200` again: nothing moves until the program on the Pi
-     is stopped and started
+   - type `forward 200` while it is locked: nothing moves, and the server says the command was ignored
+   - turn the power switch off and on, then restart the program on the Pi: nothing moves until you type a new command
+   - press Ctrl-C on the server during a move: the wheels stop at once
 
 ## On the floor
 

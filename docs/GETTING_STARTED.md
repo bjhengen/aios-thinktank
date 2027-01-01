@@ -205,7 +205,7 @@ You should see a 5-second preview.
 
 ```bash
 cd ~/robotcar
-python3 -m pi.car_hardware --test-camera --simulate
+python3 -m pi.car_hardware --test-camera
 ```
 
 Should show 10 successful frame captures.
@@ -360,7 +360,7 @@ Once everything is working:
 
 ## Safety Reminders
 
-- Always have emergency stop ready (Ctrl+C)
+- Keep the e-stop button in reach. Typing `stop` in manual mode, or Ctrl+C on the server or the Pi, also stops the car
 - Test at low speeds first
 - Clear area of obstacles
 - Monitor battery levels

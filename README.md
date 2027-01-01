@@ -289,7 +289,7 @@ jpeg_quality = 80
 - Ensure adequate space for car movement
 - The motors stop if the connection is lost, and the RoboClaw stops them itself after a second of silence
 - After an e-stop, lost USB or a motor fault, the car stays locked until you restart its program
-- Use `Ctrl+C` to safely stop both server and Pi clients
+- Keep the e-stop button in reach. `Ctrl+C` on the server or the Pi also stops the car
 
 ## License
 

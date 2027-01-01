@@ -63,4 +63,4 @@ Each task is tests first, then code, then a commit.
 - [x] **5. Server.** `tests/test_server_control.py`, `tests/test_command_generator.py`, and a run of the real server
   loop against the simulated car
 - [x] **6. Docs.** Wiring guide, first-drive checklist, and warnings on the old wiring and the Rust version
-- [ ] **7. Fresh review** of the whole branch, then fixes
+- [x] **7. Fresh review** of the whole branch, then fixes
