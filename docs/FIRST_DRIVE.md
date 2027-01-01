@@ -33,13 +33,15 @@ Do these in order. Each one has to pass before the next.
 
 ## On the floor
 
-8. Check the battery with the meter. A full pack is about 12.6V, and the RoboClaw cuts out at about 9.9V. The board's
-   own reading is about 0.3V low.
-9. Manual mode on tile, with a hand on the power switch. Hard stops have only been tested with the wheels in the air,
-   so start slowly: `forward 100`, then `forward 200`, then `forward 255`. Each time it has to stop cleanly and stay
-   stopped.
-10. Try `left 220 710`, which should be about 90°. Note what it really turns.
-11. AI mode on tile. Then carpet.
+8. Check the battery with the meter, at the two thick-wire screws on the RoboClaw's green block, with the switch on.
+   **Don't measure at the charge jack.** A probe shorted it on January 1, 2027, and it sparked. A full pack is about
+   12.6V, and the RoboClaw cuts out at about 9.9V. The board's own reading is about 0.3V low.
+9. Cover the charge jack. It has no cap, and it's live whenever the fuse is in.
+10. Manual mode on tile, with a hand on the power switch. Hard stops have only been tested with the wheels in the air,
+    so start slowly: `forward 100`, then `forward 200`, then `forward 255`. Each time it has to stop cleanly and stay
+    stopped.
+11. Try `left 220 710`, which should be about 90°. Note what it really turns.
+12. AI mode on tile. Then carpet.
 
 ## What the car says
 
